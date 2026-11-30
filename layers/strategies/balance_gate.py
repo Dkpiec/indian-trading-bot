@@ -13,6 +13,7 @@ to prevent the death spiral described in plan §7.1.
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Optional
 
 import redis.asyncio as aioredis
@@ -27,6 +28,17 @@ BALANCE_CACHE_TTL = 5  # seconds — matches plan §7.2 max_age_seconds
 ENTRY_LOCK_TTL = 15  # seconds — prevents parallel strategy races
 FLOOR_PCT = settings.balance_floor_pct  # 0.20
 
+# audit fix #7: Lua script for atomic compare-and-delete of entry locks.
+# Only deletes if the stored value matches the caller's token, preventing
+# a slow strategy from releasing a lock it no longer owns.
+_RELEASE_LUA = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+else
+    return 0
+end
+"""
+
 
 class BalanceGate:
     """Pre-trade gate: freshness check → 20% floor → margin sufficiency → lock."""
@@ -34,6 +46,9 @@ class BalanceGate:
     def __init__(self, broker: BrokerBase, redis_client: aioredis.Redis):
         self._broker = broker
         self._redis = redis_client
+        # audit fix #7: per-user ownership tokens for entry locks so
+        # release_entry_lock() can compare-and-delete safely.
+        self._lock_tokens: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -91,12 +106,21 @@ class BalanceGate:
             )
             return False
 
-        # 4. Atomic entry lock
+        # 4. Atomic entry lock (audit fix #7: ownership token + Lua release)
+        # The token makes release_entry_lock() safe to call by anyone: only
+        # the holder of the token that ACQUIRED the lock may delete it, so a
+        # slow strategy A cannot delete strategy B's lock (unconditional
+        # delete also freed a lock A no longer owned → parallel-entry race).
+        token = uuid.uuid4().hex
         lock_key = f"entry_lock:{user_id}"
-        acquired = await self._redis.set(lock_key, "1", nx=True, ex=ENTRY_LOCK_TTL)
+        acquired = await self._redis.set(
+            lock_key, token, nx=True, ex=ENTRY_LOCK_TTL
+        )
         if not acquired:
             log.info("entry_blocked_lock", user_id=user_id)
             return False
+
+        self._lock_tokens[user_id] = token
 
         log.debug(
             "entry_allowed",
@@ -107,8 +131,19 @@ class BalanceGate:
         return True
 
     async def release_entry_lock(self, user_id: str) -> None:
-        """Release the entry lock early (e.g. after order placement completes)."""
-        await self._redis.delete(f"entry_lock:{user_id}")
+        """Release the entry lock ONLY if this process still owns it.
+
+        Compare-and-delete via Lua: GET == token then DEL, atomically. An
+        expired-and-reacquired lock (different token) is left untouched.
+        """
+        token = self._lock_tokens.pop(user_id, None)
+        if not token:
+            return
+        lock_key = f"entry_lock:{user_id}"
+        try:
+            await self._redis.eval(_RELEASE_LUA, 1, lock_key, token)
+        except Exception as exc:
+            log.warning("entry_lock_release_failed", user_id=user_id, error=str(exc))
 
     # ------------------------------------------------------------------
     # Internal

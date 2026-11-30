@@ -801,7 +801,7 @@ class ExecutionEngine:
 
         # Get LTP
         symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        security_id = await self._get_security_id(cat)
         underlying = (cat.underlying or "NIFTY").upper()
         instrument_key = self._get_instrument_key(cat)
         ltp = await self._feed.get_ltp(instrument_key, security_id=security_id, symbol=underlying)
@@ -1065,7 +1065,7 @@ class ExecutionEngine:
 
         # Place the order via Dhan
         symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        security_id = await self._get_security_id(cat)
         if not security_id:
             # Dhan rejects orders with an empty securityId, so never send
             # one. The id is resolved from the option chain on the next
@@ -1204,7 +1204,7 @@ class ExecutionEngine:
             log.warning("Exit skipped: no position qty resolved", instance_id=instance_id)
             return
         symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        security_id = await self._get_security_id(cat)
         if not security_id:
             # Cannot close a position without the contract id; the next tick
             # retries once the option-chain resolver has populated it.
@@ -1372,7 +1372,7 @@ class ExecutionEngine:
         leg_str = "_".join(legs)
         return f"{underlying}_{version}_{leg_str}"
 
-    def _get_security_id(self, cat) -> str:
+    async def _get_security_id(self, cat) -> str:
         """Get the Dhan security_id for the option contract.
 
         The arm process should resolve and store security_id in
@@ -1416,59 +1416,26 @@ class ExecutionEngine:
         if cache_key in _security_id_cache:
             params["security_id"] = _security_id_cache[cache_key]
             return _security_id_cache[cache_key]
-        loop = None
+        # Fully async resolve (audit fix #3): this coroutine is awaited by
+        # the caller, so there is no asyncio.run() nested-loop crash and no
+        # fire-and-forget create_task() race that returned "" for ticks
+        # until the background task happened to land. A single awaited
+        # lookup populates the cache before the order path proceeds.
+        client = self._dhan  # authenticated DhanClient from main.py
+        if client is None:
+            log.warning("security_id resolve skipped: no Dhan client", catalog_id=cat.id)
+            return ""
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is None:
-            # No running loop — safe to block briefly on a fresh one.
-            from layers.brokers.dhan_client import DhanClient
-
-            async def _resolve_once() -> str:
-                client = DhanClient(client_id="", access_token="")
-                sec_id = await client._resolve_option_security_id(
-                    self._get_segment(cat), str(expiry), float(strike), option_type
-                )
-                await client.close()
-                return sec_id or ""
-
-            try:
-                sec_id = asyncio.run(_resolve_once())
-            except Exception as e:
-                log.warning("security_id resolve failed", catalog_id=cat.id, error=str(e))
-                return ""
-            if sec_id:
-                _security_id_cache[cache_key] = sec_id
-                params["security_id"] = sec_id
-            return sec_id
-        # On the running loop: schedule the resolve and return the cached
-        # value if already known; otherwise return "" for this call and let
-        # the next tick (1s later) pick up the resolved id. The async
-        # callback stores the result in the shared cache.
-        try:
-            from layers.brokers.dhan_client import DhanClient
-
-            client = self._dhan  # authenticated DhanClient from main.py
-
-            async def _resolve_async() -> None:
-                if client is None:
-                    return
-                sec_id = await client._resolve_option_security_id(
-                    self._get_segment(cat), str(expiry), float(strike), option_type
-                )
-                if sec_id and cache_key not in _security_id_cache:
-                    _security_id_cache[cache_key] = sec_id
-                    log.info(
-                        "security_id resolved via option chain",
-                        catalog_id=cat.id,
-                        security_id=sec_id,
-                    )
-
-            loop.create_task(_resolve_async())
+            sec_id = await client._resolve_option_security_id(
+                self._get_segment(cat), str(expiry), float(strike), option_type
+            )
         except Exception as e:
-            log.warning("security_id resolve deferred", catalog_id=cat.id, error=str(e))
-        return ""
+            log.warning("security_id resolve failed", catalog_id=cat.id, error=str(e))
+            return ""
+        if sec_id:
+            _security_id_cache[cache_key] = sec_id
+            params["security_id"] = sec_id
+        return sec_id
 
     def _get_segment(self, cat) -> str:
         """Return the Dhan exchange_segment for this catalog entry.

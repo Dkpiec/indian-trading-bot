@@ -134,6 +134,10 @@ async def lifespan(app: FastAPI):
     # knows "change-me-in-production" (it ships in the repo) can forge
     # master tokens. The bot still runs its execution loop; auth-protected
     # endpoints 401/403 until JWT_SECRET is set via env.
+    # audit fix #5: fail-fast production checks (encryption key, credential file perms)
+    from core.security import check_production_security
+    check_production_security()
+
     if settings.jwt_secret == "change-me-in-production":
         log.warning(
             "JWT_SECRET is the insecure default — master admin endpoints are "
@@ -417,17 +421,22 @@ async def lifespan(app: FastAPI):
     # ------------------------------------------------------------------
     from layers.strategies.engine import ExecutionEngine
 
-    engine = ExecutionEngine(
+    # audit fix #4: rename the execution engine so it no longer shadows the
+    # module-level SQLAlchemy `engine`. The old code assigned ExecutionEngine
+    # to `engine`, so the shutdown call `engine.dispose()` hit the
+    # ExecutionEngine (no such method) instead of closing the SQLAlchemy
+    # async engine's connection pool.
+    execution_engine = ExecutionEngine(
         session_factory=async_session_factory,
         dhan_client=dhan_client,
         upstox_ws=upstox_ws,
         balance_floor_pct=settings.balance_floor_pct,
     )
-    app.state.execution_engine = engine
-    await engine.start()
+    app.state.execution_engine = execution_engine
+    await execution_engine.start()
 
-    app.state.supervisor_task = asyncio.create_task(_supervisor_loop(engine))
-    log.info("Strategy supervisor started", engine_source=engine._feed.source)
+    app.state.supervisor_task = asyncio.create_task(_supervisor_loop(execution_engine))
+    log.info("Strategy supervisor started", engine_source=execution_engine._feed.source)
 
     yield
 
@@ -467,6 +476,8 @@ async def lifespan(app: FastAPI):
 
     if _redis_pool and _redis_pool is not False:
         await _redis_pool.close()
+    # Dispose the SQLAlchemy engine (module-level `engine`, no longer
+    # shadowed) so all pooled DB connections close cleanly on shutdown.
     if engine:
         await engine.dispose()
     log.info("Indian Trading Bot stopped")
@@ -485,12 +496,24 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # CORS: never combine allow_credentials=True with allow_origins=["*"].
+    # Browsers reject it per spec, and it leaks credentials to any origin.
+    # Use an explicit allowlist; fall back to a safe default for local dev.
+    import os as _cors_os
+
+    _raw_origins = _cors_os.environ.get("CORS_ALLOWED_ORIGINS", "")
+    _trusted_origins = [
+        o.strip()
+        for o in _raw_origins.split(",")
+        if o.strip()
+    ] or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_trusted_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
     )
 
     # Health endpoint
