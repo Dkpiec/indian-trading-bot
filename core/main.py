@@ -121,6 +121,93 @@ cred_router = None
 
 
 # ---------------------------------------------------------------------------
+# Strategy catalog seeding (audit fix #8: extracted from lifespan, uses
+# bound parameters instead of inline literals)
+# ---------------------------------------------------------------------------
+
+
+_STALE_CATALOG_IDS = (
+    "nifty-orb-v1", "banknifty-momentum-v1", "nifty-mean-revert-v1",
+    "dhan_v6e_nifty", "dhan_v6e_nifty_pe", "nifty_slhunt_reversal",
+    "orb_banknifty_fyers", "orb_banknifty_fyers_pe", "orb_sensex_dhan",
+    "orb_sensex_dhan_pe", "sensex_slhunt_ce", "sensex_slhunt_pe",
+)
+
+_SEED_ROWS = (
+    ("NIFTY101", "NIFTY ORB v6e", "NIFTY ORB v6e CE+PE legs", "dhan_v6e_nifty.py", "NIFTY", "NSE_FNO", "orb", '{"legs":["CE","PE"]}', "6e"),
+    ("NIFTY102", "NIFTY SL-Hunt v4.1b", "NIFTY SL-Hunt v4.1b CE leg", "nifty_slhunt_reversal.py", "NIFTY", "NSE_FNO", "slhunt", '{"legs":["CE"]}', "4.1b"),
+    ("BANKNIFTY101", "BankNifty ORB v2", "BankNifty ORB Invalidation v2 CE+PE monthly", "orb_banknifty_fyers.py", "BANKNIFTY", "NSE_FNO", "orb", '{"legs":["CE","PE"]}', "2"),
+    ("SENSEX101", "SENSEX ORB Invalidation", "SENSEX ORB Invalidation CE+PE legs", "orb_sensex_dhan.py", "SENSEX", "BSE_FNO", "orb", '{"legs":["CE","PE"]}', "5"),
+    ("SENSEX102", "SENSEX SL-Hunt V4.1g", "SENSEX SL-Hunt V4.1g CE legs", "sensex_slhunt_ce.py", "SENSEX", "BSE_FNO", "slhunt", '{"legs":["CE"]}', "4.1g"),
+)
+
+
+async def _seed_strategy_catalog(session_factory) -> None:
+    """Seed the strategy catalog if empty; fix stale SENSEX segments.
+
+    Audit fix #8: extracted from lifespan and fully parameterized — every
+    value is bound, so no string interpolation ever reaches the SQL layer.
+    """
+    from sqlalchemy import text
+
+    try:
+        async with session_factory() as session:
+            # Clear stale sample/old strategies that don't match live roster
+            await session.execute(
+                text("DELETE FROM strategy_catalog WHERE id = ANY(:ids)"),
+                {"ids": list(_STALE_CATALOG_IDS)},
+            )
+            await session.commit()
+
+            result = await session.execute(
+                text("SELECT COUNT(*) FROM strategy_catalog")
+            )
+            count = result.scalar() or 0
+            if count == 0:
+                insert_sql = text(
+                    "INSERT INTO strategy_catalog "
+                    "(id, display_name, description, plugin_file, underlying, "
+                    "segment, strategy_type, default_params, is_active, version, "
+                    "created_at, updated_at) VALUES "
+                    "(:id, :display_name, :description, :plugin_file, :underlying, "
+                    ":segment, :strategy_type, CAST(:default_params AS jsonb), "
+                    "true, :version, NOW(), NOW()) ON CONFLICT (id) DO NOTHING"
+                )
+                for row in _SEED_ROWS:
+                    await session.execute(
+                        insert_sql,
+                        {
+                            "id": row[0],
+                            "display_name": row[1],
+                            "description": row[2],
+                            "plugin_file": row[3],
+                            "underlying": row[4],
+                            "segment": row[5],
+                            "strategy_type": row[6],
+                            "default_params": row[7],
+                            "version": row[8],
+                        },
+                    )
+                log.info(
+                    "Seeded %d merged strategies (CE+PE legs)", len(_SEED_ROWS)
+                )
+            else:
+                log.info("Strategy catalog already has %d entries, skipping seed", count)
+
+            # Fix the SENSEX segment in-place on every startup (parameterized).
+            await session.execute(
+                text(
+                    "UPDATE strategy_catalog SET segment = :seg_new "
+                    "WHERE underlying = :underlying AND segment = :seg_old"
+                ),
+                {"seg_new": "BSE_FNO", "underlying": "SENSEX", "seg_old": "NSE_FNO"},
+            )
+            await session.commit()
+    except Exception as e:
+        log.warning("Strategy catalog seed skipped", error=str(e))
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
@@ -206,58 +293,11 @@ async def lifespan(app: FastAPI):
 
     # ------------------------------------------------------------------
     # Seed strategy catalog if empty (only when DB is available)
+    # audit fix #8: seed data moved out of lifespan into a dedicated
+    # function; SQL uses bound parameters instead of inline literals.
     # ------------------------------------------------------------------
     if _db_available:
-        try:
-            from sqlalchemy import text as _text
-
-            async with async_session_factory() as session:
-                # Clear any stale sample/old strategies that don't match live roster
-                await session.execute(
-                    _text("""
-                    DELETE FROM strategy_catalog WHERE id IN (
-                        'nifty-orb-v1', 'banknifty-momentum-v1', 'nifty-mean-revert-v1',
-                        'dhan_v6e_nifty', 'dhan_v6e_nifty_pe', 'nifty_slhunt_reversal',
-                        'orb_banknifty_fyers', 'orb_banknifty_fyers_pe', 'orb_sensex_dhan',
-                        'orb_sensex_dhan_pe', 'sensex_slhunt_ce', 'sensex_slhunt_pe'
-                    )
-                """)
-                )
-                await session.commit()
-
-                result = await session.execute(_text("SELECT COUNT(*) FROM strategy_catalog"))
-                count = result.scalar() or 0
-                if count == 0:
-                    await session.execute(
-                        _text("""
-                        INSERT INTO strategy_catalog (id, display_name, description, plugin_file, underlying, segment, strategy_type, default_params, is_active, version, created_at, updated_at)
-                        VALUES
-                        ('NIFTY101', 'NIFTY ORB v6e', 'NIFTY ORB v6e CE+PE legs', 'dhan_v6e_nifty.py', 'NIFTY', 'NSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '6e', NOW(), NOW()),
-                        ('NIFTY102', 'NIFTY SL-Hunt v4.1b', 'NIFTY SL-Hunt v4.1b CE leg', 'nifty_slhunt_reversal.py', 'NIFTY', 'NSE_FNO', 'slhunt', '{"legs":["CE"]}', true, '4.1b', NOW(), NOW()),
-                        ('BANKNIFTY101', 'BankNifty ORB v2', 'BankNifty ORB Invalidation v2 CE+PE monthly', 'orb_banknifty_fyers.py', 'BANKNIFTY', 'NSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '2', NOW(), NOW()),
-                        ('SENSEX101', 'SENSEX ORB Invalidation', 'SENSEX ORB Invalidation CE+PE legs', 'orb_sensex_dhan.py', 'SENSEX', 'BSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '5', NOW(), NOW()),
-                        ('SENSEX102', 'SENSEX SL-Hunt V4.1g', 'SENSEX SL-Hunt V4.1g CE legs', 'sensex_slhunt_ce.py', 'SENSEX', 'BSE_FNO', 'slhunt', '{"legs":["CE"]}', true, '4.1g', NOW(), NOW())
-                        ON CONFLICT (id) DO NOTHING
-                    """)
-                    )
-                    log.info(
-                        "Seeded 5 merged strategies (CE+PE legs) from Hermes multi-broker engine"
-                    )
-                else:
-                    log.info(f"Strategy catalog already has {count} entries, skipping seed")
-                # Fix the SENSEX segment in-place on every startup: the
-                # original seed used NSE_FNO, but SENSEX options live on
-                # BSE_FNO (Dhan) / BSE_FO (Upstox). This UPDATE fixes
-                # existing DB rows that were seeded with the wrong segment.
-                await session.execute(
-                    _text(
-                        "UPDATE strategy_catalog SET segment = 'BSE_FNO' "
-                        "WHERE underlying = 'SENSEX' AND segment = 'NSE_FNO'"
-                    )
-                )
-                await session.commit()
-        except Exception as e:
-            log.warning("Strategy catalog seed skipped", error=str(e))
+        await _seed_strategy_catalog(async_session_factory)
     else:
         log.info("Database unavailable — skipping strategy catalog seed (degraded mode)")
 
