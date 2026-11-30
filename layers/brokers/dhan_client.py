@@ -63,10 +63,7 @@ class DhanClient(BrokerBase):
         # immediately reconcile it against every source so we begin with the
         # freshest valid token rather than a possibly-stale env one.
         self._access_token = self._resolve_freshest_token(access_token)
-        log.info(
-            "Dhan client initialised",
-            token_prefix=self._access_token[:12] if self._access_token else "(none)",
-        )
+        log.info("Dhan client initialised", token_present=bool(self._access_token))
 
     # ------------------------------------------------------------------
     # Token source scanning (env + disk files, freshest-valid wins)
@@ -158,14 +155,12 @@ class DhanClient(BrokerBase):
         if best_tok and best_tok != self._access_token:
             old_exp = self._jwt_exp(self._access_token)
             new_exp = self._jwt_exp(best_tok)
-            old_prefix = self._access_token[:12] if self._access_token else "(none)"
             self._access_token = best_tok
             log.warning(
                 "Dhan access token reconciled from source",
                 source=best_src,
                 old_expiry=int(old_exp),
                 new_expiry=int(new_exp),
-                old_prefix=old_prefix,
             )
 
     @staticmethod
