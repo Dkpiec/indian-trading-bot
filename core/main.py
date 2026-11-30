@@ -641,6 +641,11 @@ def create_app() -> FastAPI:
                     status["active_strategies"] = result.scalar() or 0
             except Exception:
                 pass
+        # audit fix #9: broker error counters from the execution engine so
+        # operators can see failure rates without grepping logs.
+        exec_eng = getattr(app.state, "execution_engine", None)
+        if exec_eng and hasattr(exec_eng, "broker_errors"):
+            status["broker_errors"] = dict(exec_eng.broker_errors)
         return status
 
     # Balance endpoint (was missing)

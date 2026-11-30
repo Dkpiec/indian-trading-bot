@@ -674,6 +674,8 @@ class ExecutionEngine:
         self._plugins: Dict[str, Any] = {}  # instance_id → StrategyPlugin
         self._running = False
         self._last_tick_log = 0.0
+        # audit fix #9: broker error counters surfaced via /api/v1/status
+        self.broker_errors = {"entry_failed": 0, "exit_failed": 0, "balance_failed": 0, "rejected": 0}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1098,7 +1100,8 @@ class ExecutionEngine:
             )
             broker_order_id = order_result.get("broker_order_id", "")
             if order_result.get("status") == "REJECTED":
-                log.error(
+                self.broker_errors["rejected"] += 1
+                log.warning(
                     "Entry order rejected",
                     symbol=symbol,
                     segment=segment,
@@ -1114,7 +1117,11 @@ class ExecutionEngine:
                 catalog_id=cat.id,
             )
         except Exception as e:
-            log.error("Entry order failed", symbol=symbol, error=str(e))
+            # audit fix #9: broker failures logged at WARNING (they are
+            # operationally expected — token expiry, margin, market closed)
+            # and counted for /api/v1/status instead of lost in ERROR noise.
+            self.broker_errors["entry_failed"] += 1
+            log.warning("Entry order failed", symbol=symbol, error=str(e))
             return
 
         # Create/update StrategyInstance
@@ -1230,7 +1237,8 @@ class ExecutionEngine:
             )
             broker_order_id = order_result.get("broker_order_id", "")
             if order_result.get("status") == "REJECTED":
-                log.error(
+                self.broker_errors["rejected"] += 1
+                log.warning(
                     "Exit order rejected",
                     symbol=symbol,
                     segment=segment,
@@ -1246,7 +1254,8 @@ class ExecutionEngine:
                 catalog_id=cat.id,
             )
         except Exception as e:
-            log.error("Exit order failed", symbol=symbol, error=str(e))
+            self.broker_errors["exit_failed"] += 1
+            log.warning("Exit order failed", symbol=symbol, error=str(e))
             return
 
         # Update instance P&L
