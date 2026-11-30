@@ -867,14 +867,19 @@ async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     # 2) Live Dhan positions
     dhan_positions = []
     dhan_client = getattr(bot_mgr, "_app_state_dhan_client", None)
+    broker_error = dhan_client is None
     if dhan_client is not None:
         try:
             dhan_positions = await dhan_client.get_positions()
         except Exception as e:
+            broker_error = True
             log.warning("Failed to fetch Dhan positions", error=str(e))
 
     # Combine & display
     lines = ["📈 *Open Positions*", ""]
+    if broker_error:
+        lines.append("⚠️ Live Dhan positions unavailable; broker positions are unknown.")
+        lines.append("")
     has_any = False
 
     if strategy_positions:
@@ -889,6 +894,7 @@ async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             lines.append("")
         has_any = True
 
+    dhan_positions = [p for p in dhan_positions if p.get("netQty", 0) != 0]
     if dhan_positions:
         if has_any:
             lines.append("🏦 *Live Dhan Positions:*")
@@ -913,7 +919,10 @@ async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         has_any = True
 
     if not has_any:
-        await update.message.reply_text("📈 No open positions.")
+        if broker_error:
+            await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        else:
+            await update.message.reply_text("📈 No open positions.")
         return
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
@@ -944,54 +953,24 @@ async def cmd_profit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             total_realized = float(row.total_realized or 0)
             count = int(row.count or 0)
 
-    # 2) Live Dhan positions P&L
-    dhan_unrealized = 0.0
-    dhan_positions = []
+    # Broker and strategy figures can describe the same positions; never add them.
     dhan_client = getattr(bot_mgr, "_app_state_dhan_client", None)
-    if dhan_client is not None:
+    lines = ["💵 *P&L Summary*", "", f"🤖 Strategy-tracked ({count} instances):",
+             f"  Unrealized: ₹{total_unrealized:,.2f}",
+             f"  Realized: ₹{total_realized:,.2f}", ""]
+    if dhan_client is None:
+        lines.append("⚠️ Live Dhan P&L unavailable.")
+    else:
         try:
-            dhan_positions = await dhan_client.get_positions()
-            for pos in dhan_positions:
-                if pos.get("netQty", 0) != 0:
-                    dhan_unrealized += pos.get("unrealizedProfit", 0)
+            positions = await dhan_client.get_positions()
+            open_positions = [p for p in positions if p.get("netQty", 0) != 0]
+            unrealized = sum(float(p.get("unrealizedProfit", 0) or 0) for p in open_positions)
+            lines.extend([f"🏦 Live Dhan ({len(open_positions)} open positions):",
+                          f"  Unrealized: ₹{unrealized:,.2f}",
+                          "", "Figures are separate and may overlap; they are not added."])
         except Exception as e:
             log.warning("Failed to fetch Dhan positions for P&L", error=str(e))
-
-    # Combine & display
-    combined_unrealized = total_unrealized + dhan_unrealized
-    combined_realized = total_realized  # Dhan doesn't provide realized via /positions
-    total_count = count + len([p for p in dhan_positions if p.get("netQty", 0) != 0])
-
-    emoji_u = "🟢" if combined_unrealized >= 0 else "🔴"
-    emoji_r = "🟢" if combined_realized >= 0 else "🔴"
-    emoji_total = "🟢" if (combined_unrealized + combined_realized) >= 0 else "🔴"
-
-    lines = [
-        f"💵 *P&L Summary* ({total_count} positions)",
-        "",
-        f"{emoji_u} Unrealized: ₹{combined_unrealized:,.2f}",
-        f"{emoji_r} Realized: ₹{combined_realized:,.2f}",
-        f"{emoji_total} Total: ₹{combined_unrealized + combined_realized:,.2f}",
-        "",
-    ]
-
-    if total_unrealized != 0 or total_realized != 0:
-        lines.insert(1, f"🤖 *Strategy-Tracked ({count} instances):*")
-        lines.insert(2, f"  Unrealized: ₹{total_unrealized:,.2f}")
-        lines.insert(3, f"  Realized: ₹{total_realized:,.2f}")
-        lines.insert(4, "")
-
-    if dhan_unrealized != 0:
-        if total_unrealized != 0 or total_realized != 0:
-            lines.append(
-                f"🏦 *Live Dhan ({len([p for p in dhan_positions if p.get('netQty', 0) != 0])} positions):*"
-            )
-        else:
-            lines.append(
-                f"🏦 *Live Dhan ({len([p for p in dhan_positions if p.get('netQty', 0) != 0])} positions):*"
-            )
-        lines.append(f"  Unrealized: ₹{dhan_unrealized:,.2f}")
-        lines.append("")
+            lines.append("⚠️ Live Dhan P&L unavailable.")
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 

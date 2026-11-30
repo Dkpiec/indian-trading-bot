@@ -616,7 +616,9 @@ class DhanClient(BrokerBase):
         if resp.status_code != 200:
             raise RuntimeError(f"Dhan positions failed: {resp.status_code} {resp.text}")
         data = resp.json()
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise RuntimeError("Dhan positions failed: unexpected response format")
+        return data
 
     async def close(self) -> None:
         await self._http.aclose()
