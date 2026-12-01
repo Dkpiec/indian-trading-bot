@@ -111,16 +111,28 @@ class BalanceGate:
         # the holder of the token that ACQUIRED the lock may delete it, so a
         # slow strategy A cannot delete strategy B's lock (unconditional
         # delete also freed a lock A no longer owned → parallel-entry race).
-        token = uuid.uuid4().hex
-        lock_key = f"entry_lock:{user_id}"
-        acquired = await self._redis.set(
-            lock_key, token, nx=True, ex=ENTRY_LOCK_TTL
-        )
-        if not acquired:
-            log.info("entry_blocked_lock", user_id=user_id)
-            return False
+        # audit fix #2: wrap Redis calls in try/except so a Redis outage
+        # blocks entries (fail-close) instead of crashing the tick loop.
+        # The caller (engine._execute_entry) catches the False return and
+        # increments broker_errors['balance_failed'].
+        try:
+            token = uuid.uuid4().hex
+            lock_key = f"entry_lock:{user_id}"
+            acquired = await self._redis.set(
+                lock_key, token, nx=True, ex=ENTRY_LOCK_TTL
+            )
+            if not acquired:
+                log.info("entry_blocked_lock", user_id=user_id)
+                return False
 
-        self._lock_tokens[user_id] = token
+            self._lock_tokens[user_id] = token
+        except Exception as exc:
+            log.error(
+                "entry_blocked_redis_error",
+                user_id=user_id,
+                error=str(exc),
+            )
+            return False
 
         log.debug(
             "entry_allowed",
