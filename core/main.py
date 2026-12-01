@@ -646,6 +646,12 @@ def create_app() -> FastAPI:
         exec_eng = getattr(app.state, "execution_engine", None)
         if exec_eng and hasattr(exec_eng, "broker_errors"):
             status["broker_errors"] = dict(exec_eng.broker_errors)
+        # audit fix #5: reflect degraded mode when session_factory was None
+        # at engine start (DB unavailable at boot). The engine still runs
+        # (market data, WS feed) but cannot evaluate or place orders.
+        if exec_eng and getattr(exec_eng, "_degraded", False):
+            status["engine_mode"] = "degraded"
+            status["database"] = "unavailable"
         return status
 
     # Balance endpoint (was missing)
