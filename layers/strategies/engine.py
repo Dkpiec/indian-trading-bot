@@ -666,6 +666,7 @@ class ExecutionEngine:
         balance_floor_pct: float = 0.20,
     ):
         self._session_factory = session_factory
+        self._degraded = False
         self._dhan = dhan_client
         self._upstox_ws = upstox_ws
         self._floor_pct = balance_floor_pct
@@ -682,6 +683,16 @@ class ExecutionEngine:
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
+        # audit fix #5: guard against missing session_factory so the engine
+        # degrades gracefully instead of crashing on the first tick. The
+        # /api/v1/status endpoint reads this flag to report degraded mode.
+        if not self._session_factory:
+            log.warning(
+                "ExecutionEngine running in DEGRADED mode: no session_factory configured"
+            )
+            self._degraded = True
+            return
+        self._degraded = False
         self._running = True
         # Pre-fetch the Upstox instruments JSON so resolve_instrument_key()
         # can map (segment, expiry, strike, opt_type) -> "SEG|numeric_id"
@@ -1047,6 +1058,8 @@ class ExecutionEngine:
                         floor_pct=self._floor_pct,
                         catalog_id=cat.id,
                     )
+                    # audit fix #2: count balance-gate blocks for /api/v1/status
+                    self.broker_errors["balance_failed"] += 1
                     return
                 log.debug(
                     "Balance gate passed",
@@ -1058,6 +1071,8 @@ class ExecutionEngine:
                 # Fail-CLOSE: if we can't read the balance, do NOT place the
                 # order. The old code logged 'proceeding' (fail-open) which
                 # allowed unvalidated entries.
+                # audit fix #2: count balance-gate failures for /api/v1/status
+                self.broker_errors["balance_failed"] += 1
                 log.error(
                     "Balance gate check failed — blocking entry (fail-close)",
                     error=str(e),
@@ -1289,6 +1304,17 @@ class ExecutionEngine:
                         inst.net_qty = remaining if (inst.net_qty or 0.0) > 0 else -remaining
                     inst.last_ltp = ltp
 
+                    # audit fix #1: persist tp1_hit into parameters so the next
+                    # tick sees the staged-exit state. Without this merge+commit
+                    # the plugin re-evaluates TP1 on every tick and either
+                    # double-exits or never advances to TP2.
+                    params = dict(inst.parameters or {})
+                    if signal.get("tp1_hit"):
+                        params["tp1_hit"] = True
+                    if remaining <= 0:
+                        params.pop("tp1_hit", None)
+                    inst.parameters = params
+
                     # Log the trade
                     ledger = TradeOrderLedger(
                         user_id=uid,
@@ -1417,11 +1443,14 @@ class ExecutionEngine:
             )
             return ""
         # Cache resolved ids in a process-local dict (keyed by
-        # (segment, expiry, strike, option_type)) — this helper is called
-        # from sync paths on the running event loop, so it cannot await;
+        # (segment, underlying, expiry, strike, option_type)) — audit fix #6:
+        # including underlying prevents cross-underlying collisions when two
+        # underlyings share the same expiry+strike+type tuple. This helper is
+        # called from sync paths on the running event loop, so it cannot await;
         # the async resolver below schedules the lookup and remembers the
         # result for the next call.
-        cache_key = (self._get_segment(cat), str(expiry), float(strike), option_type)
+        underlying_code = (cat.underlying or "NIFTY").upper()
+        cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
         if cache_key in _security_id_cache:
             params["security_id"] = _security_id_cache[cache_key]
             return _security_id_cache[cache_key]
