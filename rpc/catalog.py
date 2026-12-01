@@ -7,6 +7,8 @@ from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy import select
 
+from core.security import get_current_user
+
 router = APIRouter()
 
 
@@ -73,7 +75,11 @@ async def list_catalog(request: Request):
 
 
 @router.post("/subscribe")
-async def subscribe(req: SubscribeRequest, request: Request):
+async def subscribe(
+    req: SubscribeRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),  # audit fix #4
+):
     """Subscribe to a catalog strategy (creates user_subscription)."""
     from layers.state.models import StrategyCatalog, UserSubscription, User
     import uuid as _uuid
@@ -153,7 +159,11 @@ async def subscribe(req: SubscribeRequest, request: Request):
 
 
 @router.delete("/unsubscribe/{catalog_id}")
-async def unsubscribe(catalog_id: str, request: Request):
+async def unsubscribe(
+    catalog_id: str,
+    request: Request,
+    user: dict = Depends(get_current_user),  # audit fix #4
+):
     """Remove subscription and stop associated instance."""
     from layers.state.models import UserSubscription
     import uuid as _uuid
@@ -162,7 +172,10 @@ async def unsubscribe(catalog_id: str, request: Request):
     if not session_factory:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    user_uuid = _uuid.uuid5(_uuid.NAMESPACE_URL, "trading-bot:user:system")
+    # audit fix #4: scope the lookup to the authenticated user's UUID instead
+    # of the hardcoded system user, so callers can only delete their own
+    # subscriptions.
+    user_uuid = _uuid.UUID(str(user["user_id"]))
 
     async with session_factory() as session:
         sub_result = await session.execute(
