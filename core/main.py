@@ -353,13 +353,26 @@ async def lifespan(app: FastAPI):
     dhan_client_id = _disk_credential("DHAN_CLIENT_ID", settings.dhan_client_id)
 
     if dhan_token and dhan_client_id:
-        dhan_client = DhanClient(client_id=dhan_client_id, access_token=dhan_token)
-        log.info(
-            "Dhan REST client initialized",
-            source="settings"
-            if (settings.dhan_access_token and settings.dhan_client_id)
-            else "disk/env",
-        )
+        # audit fix: DhanClient init must never silently die — a swallowed
+        # exception here left BotManager._app_state_dhan_client None for the
+        # whole process lifetime, breaking /balance, /profit and /trades
+        # with no error in the logs. Log the failure and keep dhan_client None
+        # (degraded mode) so operators can see exactly why.
+        try:
+            dhan_client = DhanClient(client_id=dhan_client_id, access_token=dhan_token)
+            log.info(
+                "Dhan REST client initialized",
+                source="settings"
+                if (settings.dhan_access_token and settings.dhan_client_id)
+                else "disk/env",
+            )
+        except Exception as e:
+            dhan_client = None
+            log.error(
+                "DhanClient initialization FAILED — bot broker commands (/balance, /profit, /trades) will be unavailable",
+                error=str(e),
+                error_type=type(e).__name__,
+            )
     else:
         log.warning(
             "DHAN credentials incomplete — Dhan REST disabled",
