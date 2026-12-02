@@ -1577,72 +1577,48 @@ async def _run_refresh_in_background(
     creds: dict,
     query,
 ) -> None:
-    """Run the refresh script in a background task and notify the chat on completion."""
-    import subprocess
+    """Trigger DhanClient hot-reload of the token from disk sources.
 
-    script_map = {
-        "dhan": ["/opt/data/.venv/bin/python", "/opt/data/scripts/dhan-renew.py", "--force"],
-        "fyers": [
-            "/opt/data/.venv/bin/python",
-            "/opt/data/scripts/fyers_headless_auth.py",
-            "--force",
-        ],
-        "upstox": None,  # Upstox uses env-var based tokens, no TOTP refresh script
-    }
+    The secrets mount is read-only inside the container, so a full token
+    renewal CANNOT run here — that is the host-side daily cron's job
+    (dhan-renew.py). What we can do inside the app is force the DhanClient
+    to re-scan every token source (env + disk files) and swap in the
+    freshest valid token, which is exactly what was missing when the
+    refresh cron wrote a new token but the app kept the stale one.
+    """
+    if not update.callback_query:
+        return
+    query = update.callback_query
 
-    cmd = script_map.get(broker)
-    if cmd is None:
+    bot_mgr = context.bot_data.get("bot_manager")
+    dhan_client = getattr(bot_mgr, "_app_state_dhan_client", None)
+    if dhan_client is None:
         await query.edit_message_text(
-            f"⚠️ {SUPPORTED_BROKERS[broker]['name']} does not support TOTP refresh.\n"
-            f"Tokens are managed via environment variables."
+            "❌ Dhan client is not initialized in this process — nothing to reload.\n"
+            "Check the app startup logs for the DhanClient init error."
         )
         return
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd="/opt/data",
-        )
-        # Poll for completion up to 300s
-        for _ in range(60):
-            await asyncio.sleep(5)
-            if proc.poll() is not None:
-                break
-        else:
-            proc.kill()
-            await query.edit_message_text(
-                f"❌ {SUPPORTED_BROKERS[broker]['name']} refresh timed out (5 min) and was killed."
-            )
-            return
+    old_exp = dhan_client._jwt_exp(dhan_client._access_token)
+    dhan_client._maybe_reload_token(force=True)
+    new_exp = dhan_client._jwt_exp(dhan_client._access_token)
 
-        stdout = str(proc.stdout.read()) if proc.stdout is not None else ""
-        stderr = str(proc.stderr.read()) if proc.stderr is not None else ""
-
-        if proc.returncode == 0:
-            combined = stdout + stderr
-            summary_lines = [l for l in combined.split("\n") if l.strip()][-3:]
-            summary = "\n".join(summary_lines) if summary_lines else "Refresh complete."
-            await query.edit_message_text(
-                f"✅ *{SUPPORTED_BROKERS[broker]['name']}* token refreshed successfully.\n\n"
-                f"```\n{summary}\n```\n\n"
-                f"Check /tokenstatus to confirm.",
-                parse_mode="Markdown",
-            )
-        else:
-            err_text = (stderr or stdout).strip()[-500:]
-            await query.edit_message_text(
-                f"❌ *{SUPPORTED_BROKERS[broker]['name']}* refresh failed:\n"
-                f"```\n{err_text}\n```",
-                parse_mode="Markdown",
-            )
-
-    except Exception as e:
+    if new_exp <= old_exp:
         await query.edit_message_text(
-            f"❌ Refresh error for {SUPPORTED_BROKERS[broker]['name']}: {e}"
+            "ℹ️ No fresher Dhan token found among the mounted sources.\n"
+            "A full renewal must run host-side via the daily cron\n"
+            "(secrets mount is read-only inside the container).\n"
         )
+        return
+
+    exp_dt = datetime.fromtimestamp(new_exp, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC"
+    )
+    await query.edit_message_text(
+        f"✅ Dhan token hot-reloaded. New expiry: `{exp_dt}`\n"
+        "Check /tokenstatus to confirm.",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_broker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
