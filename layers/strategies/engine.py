@@ -804,7 +804,7 @@ class ExecutionEngine:
 
         # Load or create the strategy instance
         instance_id = f"{uid.hex[:8]}_{cat.id}"
-        plugin = self._get_plugin(instance_id, cat)
+        plugin = self._get_plugin(instance_id, cat, custom_params=sub.custom_params)
         if not plugin:
             log.warning("Failed to load plugin", catalog_id=cat.id)
             return
@@ -1139,6 +1139,30 @@ class ExecutionEngine:
             log.warning("Entry order failed", symbol=symbol, error=str(e))
             return
 
+        # Confirm the fill from the broker before recording it. The old
+        # code wrote status=FILLED with price=ltp immediately after the
+        # order call, so partial fills / async rejections were booked as
+        # complete fills at a made-up price. Poll the free /orders/history
+        # endpoint until a terminal state (bounded, ~10s).
+        fill = await self._confirm_fill(broker_order_id)
+        fill_price = fill.get("price") or ltp
+        fill_qty = fill.get("filled_qty") or qty
+        if fill["status"] == "REJECTED":
+            self.broker_errors["rejected"] += 1
+            log.warning(
+                "Entry order rejected at broker (post-confirmation)",
+                order_id=broker_order_id,
+            )
+            return
+        if fill["status"] not in ("FILLED", "PARTIAL"):
+            # Not terminal — record PENDING so the next tick can reconcile
+            # instead of pretending the fill happened.
+            log.warning(
+                "Entry order not terminal after polling — recording PENDING",
+                order_id=broker_order_id,
+                status=fill["status"],
+            )
+
         # Create/update StrategyInstance
         async with self._session_factory() as session:
             result = await session.execute(
@@ -1157,12 +1181,12 @@ class ExecutionEngine:
                 session.add(inst)
 
             inst.status = "RUNNING"
-            inst.entry_price = ltp
+            inst.entry_price = fill_price
             inst.last_ltp = ltp
-            inst.net_qty = qty if side == "BUY" else -qty
+            inst.net_qty = fill_qty if side == "BUY" else -fill_qty
             inst.unrealized_pnl = 0.0
 
-            # Log the trade
+            # Log the trade with the broker-confirmed fill, not the tick LTP.
             ledger = TradeOrderLedger(
                 user_id=uid,
                 instance_id=instance_id,
@@ -1170,12 +1194,12 @@ class ExecutionEngine:
                 order_id=broker_order_id,
                 symbol=symbol,
                 side=side,
-                quantity=qty,
-                price=ltp,
+                quantity=fill_qty,
+                price=fill_price,
                 order_type="MARKET",
-                status="FILLED",
-                filled_quantity=qty,
-                average_price=ltp,
+                status="PENDING" if fill["status"] == "OPEN" else "FILLED",
+                filled_quantity=fill_qty,
+                average_price=fill_price,
             )
             session.add(ledger)
             await session.commit()
@@ -1184,8 +1208,8 @@ class ExecutionEngine:
         await self._notify(
             uid,
             f"🟢 ENTRY {cat.display_name}\n"
-            f"Side: {side} | Qty: {qty}\n"
-            f"Price: ₹{ltp:,.2f} | Symbol: {symbol}\n"
+            f"Side: {side} | Qty: {fill_qty}\n"
+            f"Price: ₹{fill_price:,.2f} | Symbol: {symbol}\n"
             f"Order: {broker_order_id}",
         )
 
@@ -1273,6 +1297,20 @@ class ExecutionEngine:
             log.warning("Exit order failed", symbol=symbol, error=str(e))
             return
 
+        # Confirm the fill from the broker before recording P&L. Same rule
+        # as the entry path: never book P&L at the tick LTP when the real
+        # fill price is available from the free /orders/history endpoint.
+        fill = await self._confirm_fill(broker_order_id)
+        fill_price = fill.get("price") or ltp
+        fill_qty = fill.get("filled_qty") or qty
+        if fill["status"] == "REJECTED":
+            self.broker_errors["exit_failed"] += 1
+            log.warning(
+                "Exit order rejected at broker (post-confirmation) — position still open",
+                order_id=broker_order_id,
+            )
+            return
+
         # Update instance P&L
         async with self._session_factory() as session:
             result = await session.execute(
@@ -1283,11 +1321,11 @@ class ExecutionEngine:
                 entry_px = inst.entry_price or 0.0
                 if entry_px > 0:
                     if side == "SELL":
-                        pnl = (ltp - entry_px) * qty
+                        pnl = (fill_price - entry_px) * fill_qty
                     else:
-                        pnl = (entry_px - ltp) * qty
+                        pnl = (entry_px - fill_price) * fill_qty
                     inst.realized_pnl = (inst.realized_pnl or 0.0) + pnl
-                    remaining = abs(inst.net_qty or 0.0) - qty
+                    remaining = abs(inst.net_qty or 0.0) - fill_qty
                     if remaining <= 0:
                         # Full close: reset the instance
                         inst.net_qty = 0.0
@@ -1315,7 +1353,7 @@ class ExecutionEngine:
                         params.pop("tp1_hit", None)
                     inst.parameters = params
 
-                    # Log the trade
+                    # Log the trade with the broker-confirmed fill price/qty.
                     ledger = TradeOrderLedger(
                         user_id=uid,
                         instance_id=instance_id,
@@ -1323,12 +1361,12 @@ class ExecutionEngine:
                         order_id=broker_order_id,
                         symbol=symbol,
                         side=side,
-                        quantity=qty,
-                        price=ltp,
+                        quantity=fill_qty,
+                        price=fill_price,
                         order_type="MARKET",
-                        status="FILLED",
-                        filled_quantity=qty,
-                        average_price=ltp,
+                        status="PENDING" if fill["status"] == "OPEN" else "FILLED",
+                        filled_quantity=fill_qty,
+                        average_price=fill_price,
                         pnl=pnl,
                     )
                     session.add(ledger)
@@ -1339,8 +1377,8 @@ class ExecutionEngine:
                     await self._notify(
                         uid,
                         f"{emoji} EXIT {cat.display_name}\n"
-                        f"Side: {side} | Qty: {qty}\n"
-                        f"Price: ₹{ltp:,.2f} | P&L: {pnl:+,.2f}\n"
+                        f"Side: {side} | Qty: {fill_qty}\n"
+                        f"Price: ₹{fill_price:,.2f} | P&L: {pnl:+,.2f}\n"
                         f"Order: {broker_order_id}",
                     )
 
@@ -1357,8 +1395,14 @@ class ExecutionEngine:
         "SENSEX102": "sensex_slhunt_reversal",
     }
 
-    def _get_plugin(self, instance_id: str, cat) -> Optional[Any]:
-        """Load or return a cached StrategyPlugin instance."""
+    def _get_plugin(
+        self, instance_id: str, cat, custom_params: Optional[dict] = None
+    ) -> Optional[Any]:
+        """Load or return a cached StrategyPlugin instance.
+
+        Per-user subscription custom_params are merged ON TOP of catalog
+        default_params (they were silently ignored before).
+        """
         if instance_id in self._plugins:
             return self._plugins[instance_id]
 
@@ -1379,8 +1423,10 @@ class ExecutionEngine:
             # and StrategyPlugin may be absent on some plugins — handle it in
             # the except below. B009 is a false-positive here.
             plugin_cls = getattr(module, "StrategyPlugin")  # noqa: B009
-            # Merge default_params with any subscription overrides
+            # Merge default_params ← per-user subscription overrides.
             params = dict(cat.default_params or {})
+            if custom_params:
+                params.update(custom_params)
             # Armed strategies are expected to take entries automatically when
             # a valid signal fires. ORB v6e, ORB v2, and universal_momentum_straddle
             # gate their entry branches on this flag — it was never set, making
@@ -1417,7 +1463,10 @@ class ExecutionEngine:
         An empty security_id makes Dhan reject every order, which was
         the silent cause of "no trade ever fills".
         """
-        params = cat.default_params or {}
+        # Work on a COPY: mutating the shared ORM object's default_params
+        # without a commit is a latent side-effect bug (audit item #1).
+        # The _security_id_cache already persists resolutions in-process.
+        params = dict(cat.default_params or {})
         sid = str(params.get("security_id", "") or "")
         if sid:
             return sid
@@ -1593,3 +1642,63 @@ class ExecutionEngine:
             log.info("Trade notification", user_id=str(uid), text=text[:200])
         except Exception as e:
             log.warning("Notification failed", error=str(e))
+
+    # ------------------------------------------------------------------
+    # Fill confirmation (broker-verified fills)
+    # ------------------------------------------------------------------
+
+    _FILL_POLL_ATTEMPTS = 10
+    _FILL_POLL_INTERVAL_S = 1.0
+    _DHAN_TERMINAL_STATES = {"CLOSED", "CANCELLED", "REJECTED"}
+
+    async def _confirm_fill(self, broker_order_id: str) -> Dict[str, Any]:
+        """Poll the free Dhan /orders/history endpoint until the order
+        reaches a terminal state, and return the REAL fill price/qty.
+
+        Returns {"status", "price", "filled_qty"}. Falls back to
+        status=UNKNOWN with price=None so callers can record PENDING
+        instead of inventing a fill. Never uses a chargeable endpoint.
+        """
+        if not self._dhan or not broker_order_id:
+            return {"status": "UNKNOWN", "price": None, "filled_qty": 0}
+        for attempt in range(self._FILL_POLL_ATTEMPTS):
+            try:
+                st = await self._dhan.get_order_status(broker_order_id)
+            except Exception as e:
+                log.warning(
+                    "Fill confirmation poll failed",
+                    order_id=broker_order_id,
+                    attempt=attempt + 1,
+                    error=str(e),
+                )
+                st = {"status": "UNKNOWN"}
+            state = str(st.get("status") or "").upper()
+            raw = st.get("raw") or {}
+            if state in self._DHAN_TERMINAL_STATES:
+                if state in ("REJECTED", "CANCELLED"):
+                    return {"status": "REJECTED", "price": None, "filled_qty": 0}
+                try:
+                    price = float(
+                        raw.get("averageTradedPrice") or raw.get("averagePrice") or 0
+                    ) or None
+                    filled = int(
+                        float(raw.get("tradedQuantity") or raw.get("filledQty") or 0)
+                    )
+                except (TypeError, ValueError):
+                    price, filled = None, 0
+                return {
+                    "status": "FILLED" if (filled or price) else "UNKNOWN",
+                    "price": price,
+                    "filled_qty": filled,
+                }
+            await asyncio.sleep(self._FILL_POLL_INTERVAL_S)
+        # Bounded retries exhausted — not terminal yet; report what we know
+        # so callers record PENDING and reconcile on a later tick.
+        try:
+            st = await self._dhan.get_order_status(broker_order_id)
+            raw = st.get("raw") or {}
+            price = float(raw.get("averageTradedPrice") or 0) or None
+            filled = int(float(raw.get("tradedQuantity") or 0))
+        except Exception:
+            price, filled = None, 0
+        return {"status": "OPEN", "price": price, "filled_qty": filled}
