@@ -13,6 +13,7 @@ positions. The kill-all endpoint additionally requires require_master().
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -26,6 +27,21 @@ log = logging.getLogger(__name__)
 
 def _session(request: Request):
     return getattr(request.app.state, "async_session_factory", None)
+
+
+def _user_uuid(user: dict) -> "uuid.UUID":
+    """Resolve the JWT subject to a UUID column value.
+
+    The system JWT uses sub='system', which is not a valid UUID and would
+    crash any query against a UUID column. Use the same deterministic
+    uuid5 mapping as layers/telegram/commands.py so REST and Telegram
+    paths resolve the same identity.
+    """
+    raw = str(user["user_id"])
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"trading-bot:user:{raw}")
 
 
 def _dhan(request: Request):
@@ -124,7 +140,7 @@ async def get_profit(
                     func.coalesce(func.sum(DailyPnl.total_trades), 0).label("trades"),
                 ).where(
                     DailyPnl.trade_date >= today_start,
-                    DailyPnl.user_id == user["user_id"],
+                    DailyPnl.user_id == _user_uuid(user),
                 )
             )
             today_realized, today_unrealized, today_trades = r2.one()
@@ -165,7 +181,7 @@ async def get_fills(
                 select(TradeOrderLedger)
                 .where(
                     TradeOrderLedger.status == "FILLED",
-                    TradeOrderLedger.user_id == user["user_id"],
+                    TradeOrderLedger.user_id == _user_uuid(user),
                 )
                 .order_by(TradeOrderLedger.created_at.desc())
                 .limit(limit)
@@ -209,7 +225,7 @@ async def get_orders(
         async with session_factory() as session:
             result = await session.execute(
                 select(TradeOrderLedger)
-                .where(TradeOrderLedger.user_id == user["user_id"])
+                .where(TradeOrderLedger.user_id == _user_uuid(user))
                 .order_by(TradeOrderLedger.created_at.desc())
                 .limit(limit)
             )
