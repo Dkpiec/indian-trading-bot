@@ -754,6 +754,10 @@ class ExecutionEngine:
         if not armed_subs:
             return
 
+        # 1a. audit fix: reconcile PENDING ledger rows against the broker
+        # (free /orders/history endpoint), at most once per 60s.
+        await self._reconcile_pending_orders()
+
         # 1b. Drive WS liveness/reconnect: if the WS feed is running but the
         #     socket flapped (the 'socket is already closed' race), force a
         #     fresh streamer + socket so option LTPs flow again. This runs
@@ -884,6 +888,12 @@ class ExecutionEngine:
                 state["net_qty"] = inst.net_qty
                 state["entry_price"] = inst.entry_price or 0.0
                 state["unrealized_pnl"] = inst.unrealized_pnl or 0.0
+                # audit fix: expose persisted parameters (tp1_hit, _bars_held)
+                # to the plugin and mirror tp1_hit as a top-level state key
+                # — the SLHUNT plugins read both forms.
+                inst_params = dict(inst.parameters or {})
+                state["_params"] = inst_params
+                state["tp1_hit"] = bool(inst_params.get("tp1_hit"))
 
             # Check if a trade was taken today.
             # TradeOrderLedger.created_at is stored in UTC (Postgres
@@ -1383,9 +1393,121 @@ class ExecutionEngine:
                     )
 
     # ------------------------------------------------------------------
-    # Plugin loading
+    # PENDING order reconciliation
     # ------------------------------------------------------------------
 
+    _RECONCILE_INTERVAL_S = 60.0
+
+    async def _reconcile_pending_orders(self) -> None:
+        """Resolve TradeOrderLedger rows stuck in PENDING.
+
+        Polls the free Dhan /orders/history endpoint for each open PENDING
+        row at most once per interval and finalizes it: FILLED rows update
+        price/qty and instance P&L; REJECTED/CANCELLED rows mark the ledger
+        and clear the instance position so a later tick can retry safely.
+        """
+        now = time.time()
+        if now - getattr(self, "_last_reconcile_ts", 0.0) < self._RECONCILE_INTERVAL_S:
+            return
+        self._last_reconcile_ts = now
+
+        if not self._dhan:
+            return
+        from layers.state.models import StrategyInstance, TradeOrderLedger
+        from sqlalchemy import select
+
+        try:
+            async with self._session_factory() as session:
+                result = await session.execute(
+                    select(TradeOrderLedger).where(TradeOrderLedger.status == "PENDING")
+                )
+                pending = result.scalars().all()
+                for row in pending:
+                    try:
+                        st = await self._dhan.get_order_status(row.order_id)
+                        state = str(st.get("status") or "").upper()
+                        raw = st.get("raw") or {}
+                    except Exception as e:
+                        log.debug("Reconcile poll failed", order_id=row.order_id, error=str(e))
+                        continue
+
+                    if state == "CLOSED":
+                        try:
+                            price = float(raw.get("averageTradedPrice") or raw.get("averagePrice") or 0)
+                            filled = int(float(raw.get("tradedQuantity") or 0))
+                        except (TypeError, ValueError):
+                            price, filled = 0.0, 0
+                        if not (price and filled):
+                            continue
+                        row.status = "FILLED"
+                        row.filled_quantity = filled
+                        row.average_price = price
+                        row.price = price
+                        await self._finalize_pending_fill(session, row, price, filled)
+                    elif state in ("CANCELLED", "REJECTED"):
+                        row.status = "CANCELLED" if state == "CANCELLED" else "REJECTED"
+                        await self._clear_pending_instance(session, row)
+                        log.info(
+                            "Reconciled dead PENDING order",
+                            order_id=row.order_id,
+                            status=state,
+                        )
+                await session.commit()
+        except Exception as e:
+            log.warning("PENDING reconciliation failed", error=str(e))
+
+    async def _finalize_pending_fill(self, session, row, price: float, filled: int) -> None:
+        """Book P&L and instance state for a late-confirmed fill."""
+        from layers.state.models import StrategyInstance
+        from sqlalchemy import select
+
+        result = await session.execute(
+            select(StrategyInstance).where(StrategyInstance.instance_id == row.instance_id)
+        )
+        inst = result.scalar_one_or_none()
+        if not inst:
+            return
+        entry_px = inst.entry_price or 0.0
+        if entry_px > 0:
+            pnl = (price - entry_px) * filled if row.side == "SELL" else (entry_px - price) * filled
+            inst.realized_pnl = (inst.realized_pnl or 0.0) + pnl
+            row.pnl = pnl
+        if row.side == "BUY":
+            inst.net_qty = (inst.net_qty or 0.0) + filled
+            inst.entry_price = price
+            inst.status = "RUNNING"
+        else:
+            remaining = abs(inst.net_qty or 0.0) - filled
+            if remaining <= 0:
+                inst.net_qty = 0.0
+                inst.unrealized_pnl = 0.0
+                inst.status = "IDLE"
+                params = dict(inst.parameters or {})
+                params.pop("tp1_hit", None)
+                inst.parameters = params
+            else:
+                inst.net_qty = remaining if (inst.net_qty or 0.0) > 0 else -remaining
+        log.info("Reconciled late fill", order_id=row.order_id, price=price, filled=filled)
+
+    async def _clear_pending_instance(self, session, row) -> None:
+        """Clear instance position after a dead order (safe retry)."""
+        from layers.state.models import StrategyInstance
+        from sqlalchemy import select
+
+        result = await session.execute(
+            select(StrategyInstance).where(StrategyInstance.instance_id == row.instance_id)
+        )
+        inst = result.scalar_one_or_none()
+        if not inst:
+            return
+        if row.side == "BUY" and inst.status == "RUNNING" and not inst.realized_pnl:
+            inst.net_qty = 0.0
+            inst.status = "IDLE"
+            inst.entry_price = 0.0
+
+    # ------------------------------------------------------------------
+    # Plugin loading
+    # ------------------------------------------------------------------
     # Maps catalog strategy IDs to their actual plugin file in catalog/
     _PLUGIN_MAP = {
         "NIFTY101": "orb_invalidation_strategy_v6e",

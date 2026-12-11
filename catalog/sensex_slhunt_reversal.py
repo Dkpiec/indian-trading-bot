@@ -297,7 +297,7 @@ class StrategyPlugin:
 
         net_qty = float(state.get("net_qty") or 0.0)
         entry_price = float(state.get("entry_price") or 0.0)
-        opt_ltp = float(state.get("opt_ltp") or 0.0)
+        opt_ltp = float(state.get("opt_ltp") or ltp or 0.0)
 
         if net_qty != 0:
             # Holding a position: exits only, driven by the option LTP.
