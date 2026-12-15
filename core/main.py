@@ -667,6 +667,43 @@ def create_app() -> FastAPI:
             status["database"] = "unavailable"
         return status
 
+        # Diagnostic: which Dhan token sources are visible inside the container.
+    # Reports token PREFIXES and file mtimes only — never full tokens.
+    @app.get("/api/v1/debug/dhan-token-sources")
+    async def dhan_token_sources():
+        import os as _os, base64 as _b64, json as _json
+        def _prefix_exp(tok):
+            if not tok or "." not in tok:
+                return {"prefix": tok[:12] if tok else None, "exp": 0}
+            try:
+                p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
+                claims = _json.loads(_b64.urlsafe_b64decode(p))
+                return {"prefix": tok[:12], "exp": claims.get("exp", 0)}
+            except Exception:
+                return {"prefix": tok[:12], "exp": 0}
+        sources = {}
+        env_tok = _os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
+        if env_tok:
+            sources["env"] = _prefix_exp(env_tok)
+        for pth in ("/app/coolify.env", "/opt/data/trading-engine/coolify.env", "/opt/data/secrets/coolify.env"):
+            ex = _os.path.exists(pth)
+            info = {"exists": ex}
+            if ex:
+                info["mtime"] = _os.path.getmtime(pth)
+                try:
+                    with open(pth) as fh:
+                        for line in fh:
+                            line = line.strip()
+                            if line.startswith("DHAN_ACCESS_TOKEN="):
+                                t = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                info.update(_prefix_exp(t))
+                except Exception:
+                    pass
+            sources[pth] = info
+        cli = getattr(app.state, "dhan_client", None)
+        held = getattr(cli, "_access_token", "") if cli else ""
+        return {"sources": sources, "client_held": _prefix_exp(held) if held else None}
+
     # Balance endpoint (was missing)
     @app.get("/api/v1/balance")
     async def get_balance():
