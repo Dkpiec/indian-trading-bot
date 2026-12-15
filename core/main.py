@@ -685,6 +685,10 @@ def create_app() -> FastAPI:
         env_tok = _os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
         if env_tok:
             sources["env"] = _prefix_exp(env_tok)
+        # Which DHAN-prefixed env vars are set in-container (names only).
+        sources["dhan_env_keys_present"] = sorted(
+            k for k in _os.environ if "DHAN" in k.upper()
+        )
         for pth in ("/app/coolify.env", "/opt/data/trading-engine/coolify.env", "/opt/data/secrets/coolify.env"):
             ex = _os.path.exists(pth)
             info = {"exists": ex}
