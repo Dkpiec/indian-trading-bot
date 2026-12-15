@@ -613,7 +613,8 @@ class DhanClient(BrokerBase):
         self._maybe_reload_token()
         url = f"{DHAN_BASE}/positions"
         resp = await self._http.get(url, headers=self._headers())
-        if resp.status_code == 401:
+        if resp.status_code == 401 or (resp.status_code == 400 and "DH-906" in resp.text):
+            # DH-906 Invalid Token can arrive as HTTP 400; re-scan credentials.
             self._maybe_reload_token(force=True)
             resp = await self._http.get(url, headers=self._headers())
         if resp.status_code != 200:
