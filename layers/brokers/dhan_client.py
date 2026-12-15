@@ -69,6 +69,23 @@ class DhanClient(BrokerBase):
     # Token source scanning (env + disk files, freshest-valid wins)
     # ------------------------------------------------------------------
     @staticmethod
+    def _source_mtime(source_name: str) -> float:
+        """Return mtime of a candidate source so ties in JWT exp are broken
+        by "most recently written file". The 'env' source reports 0.0.
+
+        dhan-renew.py rewrites the env file at every token mint, so a
+        disk file with a newer mtime is the fresher token when two
+        candidates share the same exp (common: Dhan's 24h daily renewal).
+        """
+        if source_name in ("/app/coolify.env",):
+            import os as _os
+            try:
+                return _os.path.getmtime(source_name)
+            except OSError:
+                return 0.0
+        return 0.0
+
+    @staticmethod
     def _jwt_exp(token: Optional[str]) -> float:
         """Decode a Dhan JWT's exp claim -> unix ts, or 0 if not parseable.
 
@@ -119,9 +136,22 @@ class DhanClient(BrokerBase):
             return fallback
         # Rank by exp descending; the newest valid token wins. A dead
         # (exp in the past) token only wins if it is the only one.
+        #
+        # BUGFIX (2026-12-15): Dhan mints a fresh 24h token every morning, so a
+        # stale env-baked token and the just-minted disk token frequently carry
+        # identical exp timestamps (or the env token's exp is still "in the
+        # future" relative to now). A pure exp-descending sort then ties, and
+        # the stable sort keeps the env token first (candidate insertion order
+        # = env before disk). To break that tie, rank disk sources ahead of
+        # env when exp is equal: the disk file is rewritten by dhan-renew.py
+        # at mint time, so a higher mtime means the fresher token.
         ranked = sorted(
             cands.items(),
-            key=lambda kv: self._jwt_exp(kv[1]),
+            key=lambda kv: (
+                self._jwt_exp(kv[1]),
+                0 if kv[0] == "env" else 1,      # disk beats env on a tie
+                self._source_mtime(kv[0]),        # newest-written source wins
+            ),
             reverse=True,
         )
         if not ranked:
@@ -147,7 +177,11 @@ class DhanClient(BrokerBase):
             return
         ranked = sorted(
             cands.items(),
-            key=lambda kv: self._jwt_exp(kv[1]),
+            key=lambda kv: (
+                self._jwt_exp(kv[1]),
+                0 if kv[0] == "env" else 1,
+                self._source_mtime(kv[0]),
+            ),
             reverse=True,
         )
         best_src, best_tok = ranked[0]
