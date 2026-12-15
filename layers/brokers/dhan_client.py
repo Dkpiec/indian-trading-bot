@@ -201,7 +201,10 @@ class DhanClient(BrokerBase):
         # full re-scan of every source (env + disk) and retry ONCE. This is
         # what recovers a container that started with a stale env token:
         # the freshest disk token now takes over without a restart.
-        if resp.status_code == 401:
+        if resp.status_code == 401 or (resp.status_code == 400 and "DH-906" in resp.text):
+            # Dhan reports an invalid/expired token as HTTP 400 DH-906 (not
+            # always 401). Force a credential re-scan and retry once so a
+            # freshly minted disk token takes over without a restart.
             self._maybe_reload_token(force=True)
             resp = await self._http.get(url, headers=self._headers())
         if resp.status_code != 200:
@@ -605,7 +608,8 @@ class DhanClient(BrokerBase):
         self._maybe_reload_token()
         url = f"{DHAN_BASE}/positions"
         resp = await self._http.get(url, headers=self._headers())
-        if resp.status_code == 401:
+        if resp.status_code == 401 or (resp.status_code == 400 and "DH-906" in resp.text):
+            # DH-906 Invalid Token can arrive as HTTP 400; re-scan credentials.
             self._maybe_reload_token(force=True)
             resp = await self._http.get(url, headers=self._headers())
         if resp.status_code != 200:
