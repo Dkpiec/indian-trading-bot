@@ -970,15 +970,34 @@ class ExecutionEngine:
         during a prior window).
         """
         from layers.state.models import UserSubscription, StrategyCatalog
-        from sqlalchemy import select
+        from sqlalchemy import select, distinct
 
-        # Prime the index LTP cache for every distinct underlying so that
-        # _get_instrument_key() has a spot to compute the OTM strike. This
-        # runs only on the first _collect_armed_keys() call (the flag
-        # prevents re-fetching on later calls).
-        if not getattr(self, "_index_ltp_primed", False):
+        # Distinct underlyings among armed catalogs — used to prime the index
+        # LTP cache and re-prime when the spot goes stale.
+        try:
+            async with self._session_factory() as session:
+                result = await session.execute(select(distinct(StrategyCatalog.underlying)))
+                underlyings = [u for (u,) in result.all() if u]
+        except Exception as e:  # noqa: BLE001
+            log.debug("Catalog underlying list failed", error=str(e))
+            underlyings = []
+
+        # Prime (or re-prime) the index LTP cache so that
+        # _get_instrument_key() can auto-resolve OTM option strikes. Prime on
+        # first call, then again whenever the cached spot goes stale (>5 min)
+        # — this lets keys upgrade from a stale label to a real
+        # SEG|numeric_id key as soon as WS index ticks or fresh Yahoo quotes
+        # are available, without a restart.
+        need_prime = not getattr(self, "_index_ltp_primed", False)
+        now = time.time()
+        for u in underlyings:
+            c = _index_ltp_cache.get(u.upper())
+            if not c or (now - c[1]) > 300:
+                need_prime = True
+                break
+        if need_prime:
             self._index_ltp_primed = True
-            await self._prime_index_ltps()
+            await self._prime_index_ltps(underlyings)
 
         keys: List[str] = []
         async with self._session_factory() as session:
@@ -1004,29 +1023,30 @@ class ExecutionEngine:
                 keys.append(await self._get_instrument_key(cat))
         return keys
 
-    async def _prime_index_ltps(self) -> None:
+    async def _prime_index_ltps(self, underlyings: Optional[List[str]] = None) -> None:
         """Fetch index LTPs for all distinct underlyings (NIFTY, SENSEX, ...)
         so the option auto-resolver has a spot to compute strikes.
 
-        Uses the Dhan index poll (free for SENSEX). For NIFTY a free Yahoo
-        fallback is used (Yahoo has no SENSEX ticker, so SENSEX relies on
-        the Dhan poll). Failures are non-fatal — the strategy will just log
-        'no index LTP yet' until the next tick.
+        Uses the Upstox WS cache first (index keys are subscribed at startup;
+        fresh ticks arrive even after the close), then the free Yahoo
+        bootstrap. Never Dhan REST. Failures are non-fatal.
         """
-        from layers.state.models import StrategyCatalog
-        from sqlalchemy import select, distinct
+        if underlyings is None:
+            from layers.state.models import StrategyCatalog
+            from sqlalchemy import select, distinct
 
-        try:
-            async with self._session_factory() as session:
-                result = await session.execute(select(distinct(StrategyCatalog.underlying)))
-                underlyings = [u for (u,) in result.all() if u]
-            for u in underlyings:
-                spot = await self._fetch_index_ltp(u.upper())
-                if spot:
-                    _index_ltp_cache[u.upper()] = (float(spot), time.time())
-                    log.debug("Index LTP primed for option auto-resolve", underlying=u, ltp=spot)
-        except Exception as e:  # noqa: BLE001
-            log.debug("Index LTP priming failed", error=str(e))
+            try:
+                async with self._session_factory() as session:
+                    result = await session.execute(select(distinct(StrategyCatalog.underlying)))
+                    underlyings = [u for (u,) in result.all() if u]
+            except Exception as e:  # noqa: BLE001
+                log.debug("Index LTP priming failed", error=str(e))
+                return
+        for u in underlyings:
+            spot = await self._fetch_index_ltp(u.upper())
+            if spot:
+                _index_ltp_cache[u.upper()] = (float(spot), time.time())
+                log.debug("Index LTP primed for option auto-resolve", underlying=u, ltp=spot)
 
     async def _fetch_index_ltp(self, underlying: str) -> Optional[float]:
         """Index LTP: Upstox WS cache first (index keys are subscribed at
