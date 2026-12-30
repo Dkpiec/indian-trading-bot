@@ -684,6 +684,9 @@ class ExecutionEngine:
         self._plugins: Dict[str, Any] = {}  # instance_id → StrategyPlugin
         self._running = False
         self._last_tick_log = 0.0
+        # catalog_id -> last resolved instrument key; used to re-subscribe the
+        # WS feed when a key upgrades from a stale label to a real key.
+        self._cat_keys: Dict[str, str] = {}
         # audit fix #9: broker error counters surfaced via /api/v1/status
         self.broker_errors = {"entry_failed": 0, "exit_failed": 0, "balance_failed": 0, "rejected": 0}
 
@@ -812,6 +815,20 @@ class ExecutionEngine:
         # engine start). feed.start() is idempotent: it only subscribes
         # keys not already in _ws_subscribed.
         key = await self._get_instrument_key(cat)
+        prev_key = self._cat_keys.get(cat.id)
+        if key != prev_key:
+            self._cat_keys[cat.id] = key
+            if prev_key is not None:
+                log.info(
+                    "Re-subscribing catalog to resolved instrument key",
+                    catalog_id=cat.id,
+                    old_key=prev_key,
+                    new_key=key,
+                )
+                try:
+                    await self._feed.start([key])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Re-subscribe failed", catalog_id=cat.id, error=str(e)[:200])
         if key not in getattr(self._feed, "_ws_subscribed", set()):
             await self._feed.start([key])
 
@@ -1018,7 +1035,7 @@ class ExecutionEngine:
         u = underlying.upper()
         try:
             # 1. WS cache — fresh tick?
-            if self._ws_running and u in _index_ltp_cache:
+            if getattr(self._feed, "_ws_running", False) and u in _index_ltp_cache:
                 spot, ts = _index_ltp_cache[u]
                 if spot and (time.time() - ts) < 300:
                     return spot
