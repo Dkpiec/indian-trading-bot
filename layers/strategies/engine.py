@@ -89,6 +89,30 @@ class MarketDataFeed:
         ws = self._upstox_ws
         if not ws:
             return
+        # Case 0: the feed's own consume loop cleared _ws_running on a
+        # ws_close/ws_error tick while the adapter still holds subscribed
+        # keys. Without this branch the `if not self._ws_running: return`
+        # below parks the WS dead forever — the feed died at market close on
+        # 2026-12-17 and stayed dead for 13 days. Restart with the keys that
+        # are already subscribed, honouring the Upstox gateway cooldown and a
+        # 60s spacing between attempts (the same limits as Case 1/2).
+        if not self._ws_running and self._ws_subscribed:
+            if getattr(ws, "in_cooldown", lambda: False)():
+                log.debug(
+                    "Upstox WS stopped (feed flag cleared) but in gateway cooldown — waiting",
+                    instruments=len(self._ws_subscribed),
+                )
+                return
+            now = time.time()
+            if now - self._last_ws_reconnect_ts < 60.0:
+                return
+            self._last_ws_reconnect_ts = now
+            log.warning(
+                "Upstox WS feed stopped with instruments subscribed — restarting feed",
+                instruments=len(self._ws_subscribed),
+            )
+            await self.start(sorted(self._ws_subscribed))
+            return
         # Case 1: the WS adapter itself reports it is no longer running
         # (socket closed or errored out). Re-start immediately — BUT
         # respect the Upstox gateway cooldown. A failed handshake
@@ -188,6 +212,11 @@ class MarketDataFeed:
             await self._upstox_ws.start(all_keys, mode="ltpc")
             self._ws_running = True
             self._ws_subscribed.update(all_keys)
+            # A restart must not leave the previous consumer alive on the same
+            # adapter: UpstoxWSV3.start() installs a fresh queue, so two live
+            # consumers would split the tick stream between them.
+            if self._ws_task and not self._ws_task.done():
+                self._ws_task.cancel()
             self._ws_task = asyncio.create_task(self._ws_consume())
             log.info("Upstox WS started", instruments=len(all_keys), sample=all_keys[:4])
         except Exception as e:
