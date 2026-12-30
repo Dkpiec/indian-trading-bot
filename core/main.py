@@ -18,6 +18,46 @@ from core.security import MasterCredentialRouter, set_insecure_default_jwt_secre
 log = structlog.get_logger(__name__)
 
 
+def _install_log_buffer(app, maxlen: int = 2000) -> None:
+    """Install a bounded in-memory ring buffer of structlog records.
+
+    GET /api/v1/logs reads app.state.log_buffer. Coolify's logs API only
+    returns the container entrypoint tail (~113 lines) for this app, so
+    without this buffer an operator cannot see supervisor ticks, WS
+    reconnects or broker errors at all. Records are stored as one-line
+    strings, newest last, capped at ``maxlen``.
+    """
+    from collections import deque
+
+    buf: deque = deque(maxlen=maxlen)
+    app.state.log_buffer = buf
+
+    def _capture(logger, method_name, event_dict):
+        try:
+            parts = [f"[{method_name}] {event_dict.get('event', '')}"]
+            for key, value in event_dict.items():
+                if key == "event":
+                    continue
+                parts.append(f"{key}={value}")
+            buf.append(" ".join(parts))
+        except Exception:  # never let logging break trading
+            pass
+        return event_dict
+
+    try:
+        structlog.configure(
+            processors=[
+                _capture,
+                structlog.processors.add_log_level,
+                structlog.processors.TimeStamper(fmt="%H:%M:%S"),
+                structlog.dev.ConsoleRenderer(),
+            ]
+        )
+    except Exception as e:  # pragma: no cover - defensive
+        app.state.log_buffer = None
+        log.warning("log buffer install failed", error=str(e)[:200])
+
+
 def _run_alembic_upgrade(cfg) -> None:
     """Run alembic upgrade in a sync context (called from thread pool)."""
     from alembic import command
@@ -215,6 +255,7 @@ async def _seed_strategy_catalog(session_factory) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup/shutdown hooks."""
+    _install_log_buffer(app)
     log.info("Indian Trading Bot starting", version="4.0.0")
 
     # Refuse to serve admin APIs with the default JWT secret: anyone who
@@ -679,7 +720,26 @@ def create_app() -> FastAPI:
             status["database"] = "unavailable"
         return status
 
-        # Diagnostic: which Dhan token sources are visible inside the container.
+    # Diagnostic: Upstox WS feed state (read-only). Shows both the adapter
+    # flags and the MarketDataFeed reconnect flags so an operator can tell a
+    # healthy socket from one parked in the Case-0 dead state.
+    @app.get("/api/v1/debug/upstox-ws-state")
+    async def upstox_ws_state(request: Request):
+        ws = getattr(request.app.state, "upstox_ws", None)
+        eng = getattr(request.app.state, "execution_engine", None)
+        feed = getattr(eng, "_feed", None) if eng else None
+        last_tick = getattr(ws, "_last_tick_ts", 0.0) if ws else 0.0
+        return {
+            "adapter_running": bool(getattr(ws, "_running", False)) if ws else None,
+            "adapter_connected": bool(ws.connected) if ws else None,
+            "adapter_healthy": bool(ws.healthy()) if ws and hasattr(ws, "healthy") else None,
+            "adapter_in_cooldown": bool(ws.in_cooldown()) if ws and hasattr(ws, "in_cooldown") else None,
+            "last_tick_age_s": round(time.time() - last_tick, 1) if last_tick else None,
+            "feed_ws_running": bool(getattr(feed, "_ws_running", False)) if feed else None,
+            "feed_subscribed": sorted(getattr(feed, "_ws_subscribed", []) or []) if feed else [],
+        }
+
+    # Diagnostic: which Dhan token sources are visible inside the container.
     # Reports token PREFIXES and file mtimes only — never full tokens.
     @app.get("/api/v1/debug/dhan-token-sources")
     async def dhan_token_sources():

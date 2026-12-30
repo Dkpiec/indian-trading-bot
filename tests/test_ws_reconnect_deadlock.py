@@ -103,5 +103,48 @@ def test_restart_respects_gateway_cooldown():
     assert ws.start_calls == []
 
 
+def test_consume_path_ws_close_then_restart():
+    """End-to-end: the ws_close tick must clear the flag AND leave the feed
+    restartable on the next tick (the exact sequence that broke on 2026-12-17)."""
+
+    class _CloseOnSecondTick(_FakeWS):
+        async def ticks(self):
+            yield {"type": "tick", "instrument_key": "NSE_INDEX|NIFTY", "last_price": 25100.0}
+            yield {"type": "ws_close", "code": 1006, "error": "socket closed"}
+            # Adapter goes down with the socket, like UpstoxWSV3 does.
+            self._running = False
+            while True:
+                await asyncio.sleep(0.05)
+
+    async def scenario():
+        ws = _CloseOnSecondTick()
+        ws._running = True
+        feed = MarketDataFeed(upstox_ws=ws)
+        feed._ws_running = True
+        feed._ws_subscribed = {"NSE_INDEX|NIFTY"}
+
+        task = asyncio.create_task(feed._ws_consume())
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if feed._ws_running is False:
+                break
+        assert feed._ws_running is False, "ws_close did not clear the feed flag"
+
+        await feed._maybe_reconnect_ws()
+        assert ws.start_calls, "feed parked dead after ws_close (Case 0 regression)"
+        await asyncio.sleep(0.02)
+        if feed._ws_task and not feed._ws_task.done():
+            feed._ws_task.cancel()
+        task.cancel()
+        for t in (task, feed._ws_task):
+            if t:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))
