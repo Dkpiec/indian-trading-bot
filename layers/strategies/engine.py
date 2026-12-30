@@ -30,6 +30,13 @@ import structlog
 
 log = structlog.get_logger(__name__)
 
+
+# Dhan securityId resolution via the public scrip master (free instrument
+# metadata — NOT market data). Market data stays Upstox WS only per the
+# account rule ("for data, always use upstox ws").
+from layers.brokers.dhan_scrip_master import security_id as _dhan_security_id
+
+
 # Rate-limited logging: max 1 log per key per 30s (prevents per-tick spam)
 _log_throttle: Dict[str, float] = {}
 _LOG_THROTTLE_S = 30.0
@@ -302,87 +309,33 @@ class MarketDataFeed:
         strike: float = 0.0,
         option_type: str = "",
     ) -> Optional[float]:
-        """Get latest LTP for an instrument. Tries WS cache, then Dhan poll.
+        """Return the latest Upstox WS tick for an instrument.
 
-        When the WS is running and the key is subscribed, wait up to ~3s for
-        the first tick before falling back to Dhan (avoids the chargeable
-        option-chain call on cold start).
+        Data rule: Upstox WS only — no Dhan REST quote calls are made here
+        (the account's data plan is inactive and its quote endpoints are
+        chargeable). If the key isn't subscribed or no fresh tick exists,
+        return None — callers treat it as "no data yet", never as zero.
         """
-        # 1. Check WS cache (fresh tick < 5s old)
+        # 1. Fresh WS tick (< 5s)
         cached = self._ticks.get(instrument_key)
         if cached and (time.time() - cached["ts"]) < 5.0:
             return cached["ltp"]
 
-        # 1b. WS is running and this key is subscribed — give the feed a
-        #     short grace period for the first tick (cold start / re-sub).
+        # 1b. WS running and subscribed — wait for the first tick
         if self._ws_running and instrument_key in getattr(self, "_ws_subscribed", set()):
             for _ in range(6):
                 await asyncio.sleep(0.5)
                 cached = self._ticks.get(instrument_key)
                 if cached and (time.time() - cached["ts"]) < 5.0:
                     return cached["ltp"]
-            # Still no tick — fall through to Dhan (the key is valid but the
-            # feed may be slow or the instrument delisted).
 
-        # 2. Dhan fallback: poll quotes for the security_id
-        if self._dhan:
-            try:
-                if security_id:
-                    ltp = await self._dhan.get_option_ltp(
-                        symbol or security_id,
-                        security_id=security_id,
-                        segment=segment,
-                        expiry=expiry,
-                        strike=strike,
-                        option_type=option_type,
-                    )
-                    if ltp is not None:
-                        self._ticks[instrument_key] = {"ltp": ltp, "ts": time.time(), "src": "dhan"}
-                        return ltp
-                elif segment and strike and option_type:
-                    # No security_id but we have the contract specs — let
-                    # Dhan resolve the security_id from the option chain
-                    # (free endpoint) and fetch the LTP.
-                    ltp = await self._dhan.get_option_ltp(
-                        symbol or instrument_key,
-                        security_id="",
-                        segment=segment,
-                        expiry=expiry,
-                        strike=strike,
-                        option_type=option_type,
-                    )
-                    if ltp is not None:
-                        self._ticks[instrument_key] = {"ltp": ltp, "ts": time.time(), "src": "dhan"}
-                        return ltp
-                else:
-                    # No contract resolved (arming not done): use the index spot
-                    # so breakout/breakdown strategies can still evaluate.
-                    spot = await self._dhan.get_index_ltp(symbol)
-                    if spot is not None:
-                        self._ticks[instrument_key] = {
-                            "ltp": spot,
-                            "ts": time.time(),
-                            "src": "dhan_spot",
-                        }
-                        # Cache the index LTP so the option auto-resolver can
-                        # compute the OTM strike for this underlying.
-                        if symbol:
-                            global _index_ltp_cache
-                            _index_ltp_cache[symbol.upper()] = (float(spot), time.time())
-                        return spot
-                    _log_throttled(
-                        f"no_ltp:{instrument_key}",
-                        "debug",
-                        "No LTP available (contract not armed, index poll failed)",
-                        instrument_key=instrument_key,
-                        symbol=symbol,
-                    )
-            except Exception as e:
-                log.debug("Dhan LTP poll failed", security_id=security_id, error=str(e))
-
-        # 3. Stale cache is better than nothing
-        if cached:
-            return cached["ltp"]
+        _log_throttled(
+            f"no_ltp:{instrument_key}",
+            "debug",
+            "No Upstox WS tick available for instrument key",
+            instrument_key=instrument_key,
+            symbol=symbol,
+        )
         return None
 
     @property
@@ -416,6 +369,8 @@ _instruments_loaded_at: float = 0.0
 _instruments_by_underlying: Dict[tuple, list] = {}
 # Cached auto-resolved option keys: (segment, underlying, option_type) -> instrument_key
 _auto_key_cache: Dict[tuple, str] = {}
+# Cached auto-resolved option contracts: (segment, underlying, option_type, date) -> (strike, expiry)
+_auto_contract_cache: Dict[tuple, tuple] = {}
 
 _index_ltp_cache: Dict[str, tuple] = {}
 
@@ -438,9 +393,11 @@ def _strike_interval(underlying: str) -> float:
 def _next_weekly_expiry(underlying: str, dte_days: int = 5) -> str:
     """Compute the next weekly expiry ISO date.
 
-    NSE (NIFTY/BANKNIFTY) options expire Thursday; BSE (SENSEX) expire Friday.
-    For a 'dte 5' strategy we want the expiry ~5 days out on the next weekly
-    cycle.
+    Kept as a fallback only (today the feed builds expiries from the live
+    Upstox instruments index via `_expiry_from_index`). NSE weeklies now
+    expire Tuesday and BSE SENSEX Thursday — the old hardcoded weekday guess
+    (NSE Thursday / BSE Friday) missed the real contract and produced label
+    keys the WS silently drops.
     """
     from datetime import date, timedelta
 
@@ -452,6 +409,29 @@ def _next_weekly_expiry(underlying: str, dte_days: int = 5) -> str:
     while target.weekday() != target_weekday:
         target += timedelta(days=1)
     return target.isoformat()
+
+
+def _expiry_from_index(segment: str, underlying: str, option_type: str, min_dte: int = 2) -> Optional[str]:
+    """Earliest expiry *present in the live Upstox instruments index* for
+    (segment, underlying, option_type) with dte >= min_dte days.
+
+    Uses the index loaded by `_load_upstox_instruments()` instead of guessing
+    a weekday, so the auto-resolved key matches a real tradable contract.
+    Falls back to the index's earliest future expiry when nothing meets
+    min_dte, so a DTE-1 weekly is still tradable rather than broken.
+    """
+    from datetime import date
+
+    today = date.today()
+    cands = _instruments_by_underlying.get((segment, (underlying or "").upper(), (option_type or "CE").upper()), [])
+    if not cands:
+        return None
+    expiries = sorted({e for e, _s, _k in cands})
+    for e in expiries:
+        dte = (date.fromisoformat(e) - today).days
+        if dte >= min_dte:
+            return e
+    return expiries[0] if expiries else None
 
 
 def _find_nearest_option_key(
@@ -831,7 +811,7 @@ class ExecutionEngine:
         # Re-subscribe this key to the WS feed if it's new (armed after
         # engine start). feed.start() is idempotent: it only subscribes
         # keys not already in _ws_subscribed.
-        key = self._get_instrument_key(cat)
+        key = await self._get_instrument_key(cat)
         if key not in getattr(self._feed, "_ws_subscribed", set()):
             await self._feed.start([key])
 
@@ -849,7 +829,7 @@ class ExecutionEngine:
         symbol = self._get_symbol(cat)
         security_id = await self._get_security_id(cat)
         underlying = (cat.underlying or "NIFTY").upper()
-        instrument_key = self._get_instrument_key(cat)
+        instrument_key = await self._get_instrument_key(cat)
         ltp = await self._feed.get_ltp(instrument_key, security_id=security_id, symbol=underlying)
         if ltp is None:
             return
@@ -1004,7 +984,7 @@ class ExecutionEngine:
                 cat = cat_res.scalar_one_or_none()
                 if not cat:
                     continue
-                keys.append(self._get_instrument_key(cat))
+                keys.append(await self._get_instrument_key(cat))
         return keys
 
     async def _prime_index_ltps(self) -> None:
@@ -1032,15 +1012,17 @@ class ExecutionEngine:
             log.debug("Index LTP priming failed", error=str(e))
 
     async def _fetch_index_ltp(self, underlying: str) -> Optional[float]:
-        """Fetch the index LTP for an underlying: Dhan poll first, free
-        Yahoo fallback for NIFTY/SENSEX/BANKNIFTY."""
+        """Index LTP: Upstox WS cache first (index keys are subscribed at
+        startup), then the free Yahoo bootstrap. Never Dhan REST — market
+        data in this app is Upstox WS only."""
         u = underlying.upper()
         try:
-            if self._dhan:
-                spot = await self._dhan.get_index_ltp(u)
-                if spot:
+            # 1. WS cache — fresh tick?
+            if self._ws_running and u in _index_ltp_cache:
+                spot, ts = _index_ltp_cache[u]
+                if spot and (time.time() - ts) < 300:
                     return spot
-            # Yahoo fallback (NIFTY=^NSEI, SENSEX=^BSESN, BANKNIFTY=^NSEI).
+            # 2. Yahoo bootstrap (free) — until WS ticks land.
             if u in ("NIFTY", "SENSEX", "BANKNIFTY") and self._dhan:
                 spot = await self._dhan._yahoo_index_ltp(u)
                 if spot:
@@ -1634,31 +1616,49 @@ class ExecutionEngine:
                 expiry = first_leg.get("expiry", expiry)
                 option_type = str(first_leg.get("option_type", option_type) or option_type).upper()
         if not strike or not expiry:
-            _log_throttled(
-                f"no_sid:{cat.id}",
-                "warning",
-                "security_id unset and no strike/expiry to resolve",
-                catalog_id=cat.id,
-                params_keys=list(params.keys()),
-            )
-            return ""
+            # Params carry no strike/expiry (freshly seeded catalog rows) —
+            # auto-resolve the OTM contract from the live index LTP, then
+            # look the Dhan securityId up in the public scrip master.
+            auto_strike, auto_expiry, auto_sid = await self._auto_contract(cat, option_type)
+            if not auto_strike:
+                _log_throttled(
+                    f"no_sid:{cat.id}",
+                    "warning",
+                    "security_id unset and contract could not be auto-resolved (no index LTP yet)",
+                    catalog_id=cat.id,
+                    params_keys=list(params.keys()),
+                )
+                return ""
+            strike, expiry = auto_strike, auto_expiry
+            if auto_sid:
+                _security_id_cache[cache_key] = auto_sid
+                params["security_id"] = auto_sid
+                return auto_sid
         # Cache resolved ids in a process-local dict (keyed by
-        # (segment, underlying, expiry, strike, option_type)) — audit fix #6:
-        # including underlying prevents cross-underlying collisions when two
-        # underlyings share the same expiry+strike+type tuple. This helper is
-        # called from sync paths on the running event loop, so it cannot await;
-        # the async resolver below schedules the lookup and remembers the
-        # result for the next call.
+        # (segment, underlying, expiry, strike, option_type)) — including
+        # underlying prevents cross-underlying collisions when two underlyings
+        # share the same expiry+strike+type tuple.
         underlying_code = (cat.underlying or "NIFTY").upper()
         cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
         if cache_key in _security_id_cache:
             params["security_id"] = _security_id_cache[cache_key]
             return _security_id_cache[cache_key]
-        # Fully async resolve (audit fix #3): this coroutine is awaited by
-        # the caller, so there is no asyncio.run() nested-loop crash and no
-        # fire-and-forget create_task() race that returned "" for ticks
-        # until the background task happened to land. A single awaited
-        # lookup populates the cache before the order path proceeds.
+        # 1. Public Dhan scrip master — free instrument metadata, no Data API
+        #    plan needed, not a quote endpoint. Runs in a thread so the first
+        #    ~1-2s CSV download doesn't block the event loop.
+        try:
+            sec_id = await asyncio.to_thread(
+                _dhan_security_id, underlying_code, str(expiry), float(strike), option_type
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("security_id scrip-master lookup failed", catalog_id=cat.id, error=str(e))
+            sec_id = None
+        if sec_id:
+            _security_id_cache[cache_key] = sec_id
+            params["security_id"] = sec_id
+            return sec_id
+        # 2. Dhan option-chain REST endpoint (needs an active Data API plan;
+        #    fallback only for instruments absent from the scrip master).
         client = self._dhan  # authenticated DhanClient from main.py
         if client is None:
             log.warning("security_id resolve skipped: no Dhan client", catalog_id=cat.id)
@@ -1685,7 +1685,66 @@ class ExecutionEngine:
             return "BSE_FNO"
         return "NSE_FNO"
 
-    def _get_instrument_key(self, cat) -> str:
+    def _get_upstox_segment(self, cat) -> str:
+        """Upstox segment for the catalog entry (NSE_FO / BSE_FO).
+
+        Mirrors `_get_segment` but uses Upstox's segment codes, which is
+        what the WS V3 feed and /v3/market-quote expect.
+        """
+        seg = (cat.segment or "").replace("_FNO", "_FO")
+        if not seg:
+            seg = "BSE_FO" if (cat.underlying or "").upper().startswith("SENSEX") else "NSE_FO"
+        return seg
+
+    async def _auto_contract(self, cat, option_type: str) -> tuple:
+        """Auto-resolve ``(strike, expiry, dhan_security_id)`` for a catalog
+        entry whose params carry no strike/expiry, using:
+
+        - the Upstox WS index LTP (primed at startup) for the OTM strike
+        - the live Upstox instruments index for a real, tradable expiry
+        - the public Dhan scrip master for the numeric securityId
+
+        Returns ``(0.0, "", None)`` when nothing can be resolved yet — the
+        caller then hands out a label key that the WS drops until data lands.
+        """
+        underlying = (cat.underlying or "NIFTY").upper()
+        segment = self._get_upstox_segment(cat)
+        if not self._auto_resolve_index_ltp(underlying):
+            return 0.0, "", None
+        index_ltp = _index_ltp_cache.get(underlying, (0.0, 0))[0]
+        if index_ltp <= 0:
+            return 0.0, "", None
+        strike = _compute_option_strike(index_ltp, underlying, option_type)
+        expiry = (
+            _expiry_from_index(segment, underlying, option_type)
+            or _next_weekly_expiry(underlying, 5)
+        )
+        cache_key = (
+            segment,
+            underlying,
+            option_type.upper(),
+            datetime.now(IST).date().isoformat(),
+        )
+        if cache_key not in _auto_contract_cache:
+            sid = None
+            try:
+                sid = await asyncio.to_thread(
+                    _dhan_security_id,
+                    underlying,
+                    str(expiry),
+                    float(strike),
+                    option_type.upper(),
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "security_id lookup failed",
+                    catalog_id=getattr(cat, "id", None),
+                    error=str(e),
+                )
+            _auto_contract_cache[cache_key] = (float(strike), str(expiry), sid)
+        return tuple(_auto_contract_cache[cache_key])
+
+    async def _get_instrument_key(self, cat) -> str:
         """Best-effort Upstox instrument key.
 
         The Upstox WS V3 and REST quotes endpoints both use "SEGMENT|numeric_id"
@@ -1694,10 +1753,7 @@ class ExecutionEngine:
         must read cat.default_params for strike/expiry/legs.
         """
         underlying = cat.underlying or "NIFTY"
-        segment = cat.segment
-        if not segment:
-            segment = "BSE_FO" if underlying.upper().startswith("SENSEX") else "NSE_FO"
-        segment = segment.replace("_FNO", "_FO")
+        segment = self._get_upstox_segment(cat)
         params = cat.default_params or {}
         # strike may be at top level or inside a nested legs[0] structure.
         strike = params.get("strike", 0)
@@ -1727,16 +1783,34 @@ class ExecutionEngine:
         # For SENSEX the index LTP comes from the Dhan poll (Yahoo has no
         # free SENSEX ticker); NIFTY uses the free Yahoo source.
         if self._auto_resolve_index_ltp(underlying):
-            cached_key = _auto_key_cache.get((segment, underlying, option_type.upper()))
+            today = datetime.now(IST).date().isoformat()
+            cache_key = (segment, underlying.upper(), option_type.upper(), today)
+            cached_key = _auto_key_cache.get(cache_key)
             if cached_key:
                 return cached_key
-            index_ltp = _index_ltp_cache.get(underlying.upper(), (0, 0))[0]
-            auto_strike = _compute_option_strike(index_ltp, underlying, option_type)
-            auto_expiry = _next_weekly_expiry(underlying, 5)
-            auto_key = _resolve_option_key(
-                underlying, segment, option_type, auto_strike, auto_expiry, index_ltp=index_ltp
-            )
-            _auto_key_cache[(segment, underlying, option_type.upper())] = auto_key
+            auto_strike, auto_expiry, auto_sid = await self._auto_contract(cat, option_type)
+            if not auto_strike:
+                log.warning(
+                    "Index LTP not fresh — option key unresolved for catalog",
+                    catalog_id=cat.id,
+                    underlying=underlying,
+                    segment=segment,
+                    option_type=option_type,
+                )
+                return f"{segment}|{strike}_{underlying}_{option_type}"
+            auto_key = _resolve_option_key(underlying, segment, option_type, auto_strike, auto_expiry)
+            # Only cache real WS keys — a label is silently dropped by the
+            # Upstox WS server, so never hand one out as "resolved".
+            if auto_key.startswith(f"{segment}|") and auto_key.split("|")[1].isdigit():
+                _auto_key_cache[cache_key] = auto_key
+            else:
+                log.warning(
+                    "Auto-resolved option key is a label — WS will drop it",
+                    segment=segment,
+                    underlying=underlying,
+                    option_type=option_type,
+                    key=auto_key,
+                )
             log.info(
                 "Auto-resolved option key",
                 segment=segment,
@@ -1744,7 +1818,7 @@ class ExecutionEngine:
                 option_type=option_type,
                 strike=auto_strike,
                 expiry=auto_expiry,
-                index_ltp=index_ltp,
+                index_ltp=_index_ltp_cache.get(underlying.upper(), (0, 0))[0],
                 instrument_key=auto_key,
             )
             return auto_key
