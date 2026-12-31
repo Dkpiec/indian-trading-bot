@@ -265,24 +265,38 @@ class DhanClient(BrokerBase):
         security_id: str,
         side: str,
         quantity: int,
-        order_type: str = "MARKET",
+        order_type: str = "LIMIT",
         price: float = 0.0,
         product_type: str = "INTRADAY",
         validity: str = "DAY",
         exchange_segment: str = "NSE_FNO",
         client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # Hard safety guard: never submit MARKET orders to Dhan (or LIMIT without price).
+        ot = (order_type or "").upper()
+        if ot == "MARKET":
+            return {
+                "status": "REJECTED",
+                "broker_order_id": None,
+                "message": "MARKET orders disabled by policy; use LIMIT with price > 0",
+            }
+        if ot == "LIMIT" and (not price or price <= 0):
+            return {
+                "status": "REJECTED",
+                "broker_order_id": None,
+                "message": "LIMIT order requires price > 0",
+            }
         payload = {
             "dhanClientId": self._client_id,
             "transactionType": side.upper(),
             "exchangeSegment": exchange_segment,
             "productType": product_type,
-            "orderType": order_type,
+            "orderType": ot,
             "validity": validity,
             "securityId": str(security_id),
             "quantity": quantity,
         }
-        if order_type == "LIMIT" and price > 0:
+        if ot == "LIMIT" and price > 0:
             payload["price"] = price
         if client_order_id:
             payload["correlationId"] = client_order_id

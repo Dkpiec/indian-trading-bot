@@ -747,6 +747,9 @@ class ExecutionEngine:
         # Per-subscription cooldown after a rejected/unaffordable entry so a
         # failing signal does not hammer Dhan every 1s tick.
         self._entry_cooldown_until: Dict[str, float] = {}
+        # Daily OR (09:15–09:45 IST) auto-refresh tracking.
+        self._or_refreshed_date: Optional[str] = None
+        self._or_last_attempt_ts: float = 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -846,6 +849,11 @@ class ExecutionEngine:
                 self._last_index_prime_ts = now_t
                 await self._prime_index_ltps(["NIFTY", "BANKNIFTY", "SENSEX"])
 
+        # 1d. Auto-compute and persist today's 30m Opening Range (09:15–09:45 IST)
+        #     once 09:45 IST passes, retrying every 60s until all armed underlyings
+        #     succeed. Prevents stale yesterday OR levels from triggering entries.
+        await self._maybe_refresh_daily_or(armed_subs)
+
         # 2. Process each armed subscription
         for sub in armed_subs:
             try:
@@ -887,6 +895,13 @@ class ExecutionEngine:
         merged_params = dict(cat.default_params or {})
         if getattr(sub, "custom_params", None):
             merged_params.update(sub.custom_params)
+        # Guard against stale OR levels from a previous trading day.
+        today_ist = datetime.now(IST).date().isoformat()
+        or_date = merged_params.get("or_date")
+        if or_date and str(or_date) != today_ist:
+            merged_params["or_high"] = 0.0
+            merged_params["or_low"] = 0.0
+            merged_params["or_mid"] = 0.0
 
         # Re-subscribe this key to the WS feed if it's new (armed after
         # engine start). feed.start() is idempotent: it only subscribes
@@ -1104,6 +1119,79 @@ class ExecutionEngine:
                     continue
                 keys.append(await self._get_instrument_key(cat))
         return keys
+
+    async def _maybe_refresh_daily_or(self, armed_subs) -> None:
+        """Fetch and persist today's 30m OR (09:15–09:45 IST) into custom_params."""
+        now_ist = datetime.now(IST)
+        if (now_ist.hour, now_ist.minute) < (9, 45):
+            return
+        today_str = now_ist.date().isoformat()
+        if self._or_refreshed_date == today_str:
+            return
+        now_t = time.time()
+        if now_t - self._or_last_attempt_ts < 60.0:
+            return
+        self._or_last_attempt_ts = now_t
+
+        from layers.state.models import StrategyCatalog, UserSubscription
+        from layers.strategies.or_levels import fetch_all_opening_ranges
+        from sqlalchemy import select
+        from sqlalchemy.orm.attributes import flag_modified
+
+        async with self._session_factory() as session:
+            cat_rows = (await session.execute(select(StrategyCatalog))).scalars().all()
+            cat_by_id = {c.id: c for c in cat_rows}
+            underlyings = sorted(
+                {
+                    (cat_by_id[s.catalog_id].underlying or "").upper()
+                    for s in armed_subs
+                    if s.catalog_id in cat_by_id and cat_by_id[s.catalog_id].underlying
+                }
+            )
+            if not underlyings:
+                return
+            or_map = await asyncio.to_thread(fetch_all_opening_ranges, underlyings, today_str)
+            if not or_map:
+                log.warning("Daily OR refresh returned no data", trade_date=today_str)
+                return
+
+            updated = 0
+            sub_ids = [s.id for s in armed_subs]
+            db_subs = (
+                await session.execute(
+                    select(UserSubscription).where(UserSubscription.id.in_(sub_ids))
+                )
+            ).scalars().all()
+            for sub in db_subs:
+                cat = cat_by_id.get(sub.catalog_id)
+                if not cat:
+                    continue
+                u = (cat.underlying or "").upper()
+                info = or_map.get(u)
+                if not info:
+                    continue
+                params = dict(sub.custom_params or {})
+                params["or_high"] = str(info["or_high"])
+                params["or_low"] = str(info["or_low"])
+                params["or_mid"] = str(info["or_mid"])
+                params["or_date"] = today_str
+                sub.custom_params = params
+                flag_modified(sub, "custom_params")
+                updated += 1
+            if updated:
+                await session.commit()
+            for u, info in sorted(or_map.items()):
+                log.info(
+                    "Daily OR levels updated",
+                    underlying=u,
+                    or_date=today_str,
+                    or_high=info["or_high"],
+                    or_low=info["or_low"],
+                    or_mid=info["or_mid"],
+                    bars=info["or_bars"],
+                )
+            if set(underlyings) <= set(or_map.keys()):
+                self._or_refreshed_date = today_str
 
     async def _prime_index_ltps(self, underlyings: Optional[List[str]] = None) -> None:
         """Fetch index LTPs for all distinct underlyings (NIFTY, SENSEX, ...)

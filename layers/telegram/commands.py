@@ -1000,13 +1000,28 @@ async def cmd_forceexit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         qty = abs(int(p.net_qty))
         try:
             if dhan_client:
+                from layers.strategies.engine import _calc_limit_price
+
+                params = p.parameters or {}
+                security_id = str(params.get("security_id") or "")
+                symbol = str(params.get("symbol") or p.catalog_id)
+                segment = str(params.get("segment") or "NSE_FNO")
+                if not security_id:
+                    errors.append(f"`{p.instance_id[:12]}…`: missing security_id")
+                    continue
+                limit_price = _calc_limit_price(getattr(p, "last_ltp", 0.0) or 0.0, side)
+                if limit_price <= 0:
+                    errors.append(f"`{p.instance_id[:12]}…`: no valid LTP for LIMIT order")
+                    continue
                 order = await dhan_client.place_order(
-                    symbol=p.catalog_id,
-                    security_id=p.instance_id,
+                    symbol=symbol,
+                    security_id=security_id,
                     side=side,
                     quantity=qty,
-                    order_type="MARKET",
+                    order_type="LIMIT",
+                    price=limit_price,
                     product_type="INTRADAY",
+                    exchange_segment=segment,
                 )
                 if order.get("status") == "ACCEPTED":
                     closed += 1

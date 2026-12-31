@@ -56,7 +56,7 @@ class BrokerBase(ABC):
         security_id: str,
         side: str,
         quantity: int,
-        order_type: str = "MARKET",
+        order_type: str = "LIMIT",
         price: float = 0.0,
         product_type: str = "INTRADAY",
         validity: str = "DAY",

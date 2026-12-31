@@ -345,12 +345,19 @@ async def kill_all(
                     if not security_id:
                         errors.append(f"{inst.instance_id}: no security_id")
                         continue
+                    from layers.strategies.engine import _calc_limit_price
+
+                    limit_price = _calc_limit_price(getattr(inst, "last_ltp", 0.0) or 0.0, side)
+                    if limit_price <= 0:
+                        errors.append(f"{inst.instance_id}: no valid LTP for LIMIT order")
+                        continue
                     r = await dhan.place_order(
                         symbol=symbol,
                         security_id=security_id,
                         side=side,
                         quantity=qty,
-                        order_type="MARKET",
+                        order_type="LIMIT",
+                        price=limit_price,
                         product_type="INTRADAY",
                         exchange_segment=segment,
                     )
