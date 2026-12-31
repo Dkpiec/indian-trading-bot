@@ -3,14 +3,22 @@
 These endpoints back the Telegram bot commands that are forwarded from the
 V0 engine's TG handler. Each queries the DB models or the Dhan client for
 live data.
+
+SECURITY (audit fix #2): every endpoint now requires a valid JWT via
+Depends(get_current_user) and filters results by the authenticated user's
+id. Without this, any bearer-token holder could read/kill any user's
+positions. The kill-all endpoint additionally requires require_master().
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from core.security import get_current_user, require_master
 
 router = APIRouter()
 
@@ -21,6 +29,21 @@ def _session(request: Request):
     return getattr(request.app.state, "async_session_factory", None)
 
 
+def _user_uuid(user: dict) -> "uuid.UUID":
+    """Resolve the JWT subject to a UUID column value.
+
+    The system JWT uses sub='system', which is not a valid UUID and would
+    crash any query against a UUID column. Use the same deterministic
+    uuid5 mapping as layers/telegram/commands.py so REST and Telegram
+    paths resolve the same identity.
+    """
+    raw = str(user["user_id"])
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"trading-bot:user:{raw}")
+
+
 def _dhan(request: Request):
     return getattr(request.app.state, "dhan_client", None)
 
@@ -29,7 +52,10 @@ def _dhan(request: Request):
 # /api/v1/positions — open positions from StrategyInstance
 # ---------------------------------------------------------------------------
 @router.get("/positions")
-async def get_positions(request: Request):
+async def get_positions(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """List open positions (StrategyInstance rows with net_qty != 0)."""
     from layers.state.models import StrategyInstance, StrategyCatalog
     from sqlalchemy import select
@@ -45,7 +71,10 @@ async def get_positions(request: Request):
                 .join(
                     StrategyCatalog, StrategyInstance.catalog_id == StrategyCatalog.id, isouter=True
                 )
-                .where(StrategyInstance.net_qty != 0)
+                .where(
+                    StrategyInstance.net_qty != 0,
+                    StrategyInstance.instance_id.like(f"{user['user_id'][:8]}_%"),
+                )
                 .order_by(StrategyInstance.updated_at.desc())
             )
             rows = result.all()
@@ -74,7 +103,10 @@ async def get_positions(request: Request):
 # /api/v1/profit — P&L summary
 # ---------------------------------------------------------------------------
 @router.get("/profit")
-async def get_profit(request: Request):
+async def get_profit(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """Unrealized + realized P&L summary across all strategy instances."""
     from layers.state.models import StrategyInstance, DailyPnl
     from sqlalchemy import select, func
@@ -85,7 +117,7 @@ async def get_profit(request: Request):
 
     try:
         async with session_factory() as session:
-            # All-time P&L from strategy instances
+            # All-time P&L from strategy instances filtered by user_id prefix
             r = await session.execute(
                 select(
                     func.coalesce(func.sum(StrategyInstance.unrealized_pnl), 0.0).label(
@@ -93,7 +125,7 @@ async def get_profit(request: Request):
                     ),
                     func.coalesce(func.sum(StrategyInstance.realized_pnl), 0.0).label("realized"),
                     func.count(StrategyInstance.instance_id).label("instances"),
-                )
+                ).where(StrategyInstance.instance_id.like(f"{user['user_id'][:8]}_%"))
             )
             unreal, realized, count = r.one()
 
@@ -106,7 +138,10 @@ async def get_profit(request: Request):
                     func.coalesce(func.sum(DailyPnl.realized_pnl), 0.0).label("realized"),
                     func.coalesce(func.sum(DailyPnl.unrealized_pnl), 0.0).label("unrealized"),
                     func.coalesce(func.sum(DailyPnl.total_trades), 0).label("trades"),
-                ).where(DailyPnl.trade_date >= today_start)
+                ).where(
+                    DailyPnl.trade_date >= today_start,
+                    DailyPnl.user_id == _user_uuid(user),
+                )
             )
             today_realized, today_unrealized, today_trades = r2.one()
 
@@ -127,7 +162,11 @@ async def get_profit(request: Request):
 # /api/v1/fills — fill history from TradeOrderLedger
 # ---------------------------------------------------------------------------
 @router.get("/fills")
-async def get_fills(request: Request, limit: int = Query(20, le=200)):
+async def get_fills(
+    request: Request,
+    limit: int = Query(20, le=200),
+    user: dict = Depends(get_current_user),
+):
     """Recent fills (TradeOrderLedger rows with status=FILLED)."""
     from layers.state.models import TradeOrderLedger
     from sqlalchemy import select
@@ -140,7 +179,10 @@ async def get_fills(request: Request, limit: int = Query(20, le=200)):
         async with session_factory() as session:
             result = await session.execute(
                 select(TradeOrderLedger)
-                .where(TradeOrderLedger.status == "FILLED")
+                .where(
+                    TradeOrderLedger.status == "FILLED",
+                    TradeOrderLedger.user_id == _user_uuid(user),
+                )
                 .order_by(TradeOrderLedger.created_at.desc())
                 .limit(limit)
             )
@@ -166,7 +208,11 @@ async def get_fills(request: Request, limit: int = Query(20, le=200)):
 # /api/v1/orders — recent orders from TradeOrderLedger
 # ---------------------------------------------------------------------------
 @router.get("/orders")
-async def get_orders(request: Request, limit: int = Query(10, le=200)):
+async def get_orders(
+    request: Request,
+    limit: int = Query(10, le=200),
+    user: dict = Depends(get_current_user),
+):
     """Recent orders (all statuses) from TradeOrderLedger."""
     from layers.state.models import TradeOrderLedger
     from sqlalchemy import select
@@ -178,7 +224,10 @@ async def get_orders(request: Request, limit: int = Query(10, le=200)):
     try:
         async with session_factory() as session:
             result = await session.execute(
-                select(TradeOrderLedger).order_by(TradeOrderLedger.created_at.desc()).limit(limit)
+                select(TradeOrderLedger)
+                .where(TradeOrderLedger.user_id == _user_uuid(user))
+                .order_by(TradeOrderLedger.created_at.desc())
+                .limit(limit)
             )
             orders = [
                 {
@@ -204,7 +253,10 @@ async def get_orders(request: Request, limit: int = Query(10, le=200)):
 # /api/v1/stop-loss — per-position stop-losses
 # ---------------------------------------------------------------------------
 @router.get("/stop-loss")
-async def get_stop_loss(request: Request):
+async def get_stop_loss(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """Per-position stop-loss levels (derived from StrategyInstance params)."""
     from layers.state.models import StrategyInstance
     from sqlalchemy import select
@@ -217,7 +269,10 @@ async def get_stop_loss(request: Request):
         async with session_factory() as session:
             result = await session.execute(
                 select(StrategyInstance)
-                .where(StrategyInstance.net_qty != 0)
+                .where(
+                    StrategyInstance.net_qty != 0,
+                    StrategyInstance.instance_id.like(f"{user['user_id'][:8]}_%"),
+                )
                 .order_by(StrategyInstance.updated_at.desc())
             )
             stops = []
@@ -247,8 +302,17 @@ async def get_stop_loss(request: Request):
 # /api/v1/strategies/kill-all — close all open positions
 # ---------------------------------------------------------------------------
 @router.post("/strategies/kill-all")
-async def kill_all(request: Request):
-    """Close ALL open positions immediately (force-exit every instance)."""
+async def kill_all(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Close ALL open positions immediately (force-exit every instance).
+
+    SECURITY: requires master token — this is a platform-wide destructive
+    action that closes every user's positions.
+    """
+    require_master(user)
+
     from layers.state.models import StrategyInstance
     from sqlalchemy import select, update
 
@@ -313,7 +377,11 @@ async def kill_all(request: Request):
 # /api/v1/logs — recent log lines
 # ---------------------------------------------------------------------------
 @router.get("/logs")
-async def get_logs(request: Request, lines: int = Query(50, le=500)):
+async def get_logs(
+    request: Request,
+    lines: int = Query(50, le=500),
+    user: dict = Depends(get_current_user),
+):
     """Return the last N lines from the in-memory log buffer.
 
     The ITB doesn't persist logs to disk inside the container (Coolify

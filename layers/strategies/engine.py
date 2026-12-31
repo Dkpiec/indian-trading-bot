@@ -30,6 +30,13 @@ import structlog
 
 log = structlog.get_logger(__name__)
 
+
+# Dhan securityId resolution via the public scrip master (free instrument
+# metadata — NOT market data). Market data stays Upstox WS only per the
+# account rule ("for data, always use upstox ws").
+from layers.brokers.dhan_scrip_master import security_id as _dhan_security_id
+
+
 # Rate-limited logging: max 1 log per key per 30s (prevents per-tick spam)
 _log_throttle: Dict[str, float] = {}
 _LOG_THROTTLE_S = 30.0
@@ -88,6 +95,30 @@ class MarketDataFeed:
         within one tick cycle (~5s) instead of falling back to Dhan."""
         ws = self._upstox_ws
         if not ws:
+            return
+        # Case 0: the feed's own consume loop cleared _ws_running on a
+        # ws_close/ws_error tick while the adapter still holds subscribed
+        # keys. Without this branch the `if not self._ws_running: return`
+        # below parks the WS dead forever — the feed died at market close on
+        # 2026-12-17 and stayed dead for 13 days. Restart with the keys that
+        # are already subscribed, honouring the Upstox gateway cooldown and a
+        # 60s spacing between attempts (the same limits as Case 1/2).
+        if not self._ws_running and self._ws_subscribed:
+            if getattr(ws, "in_cooldown", lambda: False)():
+                log.debug(
+                    "Upstox WS stopped (feed flag cleared) but in gateway cooldown — waiting",
+                    instruments=len(self._ws_subscribed),
+                )
+                return
+            now = time.time()
+            if now - self._last_ws_reconnect_ts < 60.0:
+                return
+            self._last_ws_reconnect_ts = now
+            log.warning(
+                "Upstox WS feed stopped with instruments subscribed — restarting feed",
+                instruments=len(self._ws_subscribed),
+            )
+            await self.start(sorted(self._ws_subscribed))
             return
         # Case 1: the WS adapter itself reports it is no longer running
         # (socket closed or errored out). Re-start immediately — BUT
@@ -188,6 +219,11 @@ class MarketDataFeed:
             await self._upstox_ws.start(all_keys, mode="ltpc")
             self._ws_running = True
             self._ws_subscribed.update(all_keys)
+            # A restart must not leave the previous consumer alive on the same
+            # adapter: UpstoxWSV3.start() installs a fresh queue, so two live
+            # consumers would split the tick stream between them.
+            if self._ws_task and not self._ws_task.done():
+                self._ws_task.cancel()
             self._ws_task = asyncio.create_task(self._ws_consume())
             log.info("Upstox WS started", instruments=len(all_keys), sample=all_keys[:4])
         except Exception as e:
@@ -273,87 +309,33 @@ class MarketDataFeed:
         strike: float = 0.0,
         option_type: str = "",
     ) -> Optional[float]:
-        """Get latest LTP for an instrument. Tries WS cache, then Dhan poll.
+        """Return the latest Upstox WS tick for an instrument.
 
-        When the WS is running and the key is subscribed, wait up to ~3s for
-        the first tick before falling back to Dhan (avoids the chargeable
-        option-chain call on cold start).
+        Data rule: Upstox WS only — no Dhan REST quote calls are made here
+        (the account's data plan is inactive and its quote endpoints are
+        chargeable). If the key isn't subscribed or no fresh tick exists,
+        return None — callers treat it as "no data yet", never as zero.
         """
-        # 1. Check WS cache (fresh tick < 5s old)
+        # 1. Fresh WS tick (< 5s)
         cached = self._ticks.get(instrument_key)
         if cached and (time.time() - cached["ts"]) < 5.0:
             return cached["ltp"]
 
-        # 1b. WS is running and this key is subscribed — give the feed a
-        #     short grace period for the first tick (cold start / re-sub).
+        # 1b. WS running and subscribed — wait for the first tick
         if self._ws_running and instrument_key in getattr(self, "_ws_subscribed", set()):
             for _ in range(6):
                 await asyncio.sleep(0.5)
                 cached = self._ticks.get(instrument_key)
                 if cached and (time.time() - cached["ts"]) < 5.0:
                     return cached["ltp"]
-            # Still no tick — fall through to Dhan (the key is valid but the
-            # feed may be slow or the instrument delisted).
 
-        # 2. Dhan fallback: poll quotes for the security_id
-        if self._dhan:
-            try:
-                if security_id:
-                    ltp = await self._dhan.get_option_ltp(
-                        symbol or security_id,
-                        security_id=security_id,
-                        segment=segment,
-                        expiry=expiry,
-                        strike=strike,
-                        option_type=option_type,
-                    )
-                    if ltp is not None:
-                        self._ticks[instrument_key] = {"ltp": ltp, "ts": time.time(), "src": "dhan"}
-                        return ltp
-                elif segment and strike and option_type:
-                    # No security_id but we have the contract specs — let
-                    # Dhan resolve the security_id from the option chain
-                    # (free endpoint) and fetch the LTP.
-                    ltp = await self._dhan.get_option_ltp(
-                        symbol or instrument_key,
-                        security_id="",
-                        segment=segment,
-                        expiry=expiry,
-                        strike=strike,
-                        option_type=option_type,
-                    )
-                    if ltp is not None:
-                        self._ticks[instrument_key] = {"ltp": ltp, "ts": time.time(), "src": "dhan"}
-                        return ltp
-                else:
-                    # No contract resolved (arming not done): use the index spot
-                    # so breakout/breakdown strategies can still evaluate.
-                    spot = await self._dhan.get_index_ltp(symbol)
-                    if spot is not None:
-                        self._ticks[instrument_key] = {
-                            "ltp": spot,
-                            "ts": time.time(),
-                            "src": "dhan_spot",
-                        }
-                        # Cache the index LTP so the option auto-resolver can
-                        # compute the OTM strike for this underlying.
-                        if symbol:
-                            global _index_ltp_cache
-                            _index_ltp_cache[symbol.upper()] = (float(spot), time.time())
-                        return spot
-                    _log_throttled(
-                        f"no_ltp:{instrument_key}",
-                        "debug",
-                        "No LTP available (contract not armed, index poll failed)",
-                        instrument_key=instrument_key,
-                        symbol=symbol,
-                    )
-            except Exception as e:
-                log.debug("Dhan LTP poll failed", security_id=security_id, error=str(e))
-
-        # 3. Stale cache is better than nothing
-        if cached:
-            return cached["ltp"]
+        _log_throttled(
+            f"no_ltp:{instrument_key}",
+            "debug",
+            "No Upstox WS tick available for instrument key",
+            instrument_key=instrument_key,
+            symbol=symbol,
+        )
         return None
 
     @property
@@ -387,6 +369,8 @@ _instruments_loaded_at: float = 0.0
 _instruments_by_underlying: Dict[tuple, list] = {}
 # Cached auto-resolved option keys: (segment, underlying, option_type) -> instrument_key
 _auto_key_cache: Dict[tuple, str] = {}
+# Cached auto-resolved option contracts: (segment, underlying, option_type, date) -> (strike, expiry)
+_auto_contract_cache: Dict[tuple, tuple] = {}
 
 _index_ltp_cache: Dict[str, tuple] = {}
 
@@ -409,9 +393,11 @@ def _strike_interval(underlying: str) -> float:
 def _next_weekly_expiry(underlying: str, dte_days: int = 5) -> str:
     """Compute the next weekly expiry ISO date.
 
-    NSE (NIFTY/BANKNIFTY) options expire Thursday; BSE (SENSEX) expire Friday.
-    For a 'dte 5' strategy we want the expiry ~5 days out on the next weekly
-    cycle.
+    Kept as a fallback only (today the feed builds expiries from the live
+    Upstox instruments index via `_expiry_from_index`). NSE weeklies now
+    expire Tuesday and BSE SENSEX Thursday — the old hardcoded weekday guess
+    (NSE Thursday / BSE Friday) missed the real contract and produced label
+    keys the WS silently drops.
     """
     from datetime import date, timedelta
 
@@ -423,6 +409,29 @@ def _next_weekly_expiry(underlying: str, dte_days: int = 5) -> str:
     while target.weekday() != target_weekday:
         target += timedelta(days=1)
     return target.isoformat()
+
+
+def _expiry_from_index(segment: str, underlying: str, option_type: str, min_dte: int = 2) -> Optional[str]:
+    """Earliest expiry *present in the live Upstox instruments index* for
+    (segment, underlying, option_type) with dte >= min_dte days.
+
+    Uses the index loaded by `_load_upstox_instruments()` instead of guessing
+    a weekday, so the auto-resolved key matches a real tradable contract.
+    Falls back to the index's earliest future expiry when nothing meets
+    min_dte, so a DTE-1 weekly is still tradable rather than broken.
+    """
+    from datetime import date
+
+    today = date.today()
+    cands = _instruments_by_underlying.get((segment, (underlying or "").upper(), (option_type or "CE").upper()), [])
+    if not cands:
+        return None
+    expiries = sorted({e for e, _s, _k in cands})
+    for e in expiries:
+        dte = (date.fromisoformat(e) - today).days
+        if dte >= min_dte:
+            return e
+    return expiries[0] if expiries else None
 
 
 def _find_nearest_option_key(
@@ -666,6 +675,7 @@ class ExecutionEngine:
         balance_floor_pct: float = 0.20,
     ):
         self._session_factory = session_factory
+        self._degraded = False
         self._dhan = dhan_client
         self._upstox_ws = upstox_ws
         self._floor_pct = balance_floor_pct
@@ -674,12 +684,27 @@ class ExecutionEngine:
         self._plugins: Dict[str, Any] = {}  # instance_id → StrategyPlugin
         self._running = False
         self._last_tick_log = 0.0
+        # catalog_id -> last resolved instrument key; used to re-subscribe the
+        # WS feed when a key upgrades from a stale label to a real key.
+        self._cat_keys: Dict[str, str] = {}
+        # audit fix #9: broker error counters surfaced via /api/v1/status
+        self.broker_errors = {"entry_failed": 0, "exit_failed": 0, "balance_failed": 0, "rejected": 0}
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
+        # audit fix #5: guard against missing session_factory so the engine
+        # degrades gracefully instead of crashing on the first tick. The
+        # /api/v1/status endpoint reads this flag to report degraded mode.
+        if not self._session_factory:
+            log.warning(
+                "ExecutionEngine running in DEGRADED mode: no session_factory configured"
+            )
+            self._degraded = True
+            return
+        self._degraded = False
         self._running = True
         # Pre-fetch the Upstox instruments JSON so resolve_instrument_key()
         # can map (segment, expiry, strike, opt_type) -> "SEG|numeric_id"
@@ -741,6 +766,10 @@ class ExecutionEngine:
         if not armed_subs:
             return
 
+        # 1a. audit fix: reconcile PENDING ledger rows against the broker
+        # (free /orders/history endpoint), at most once per 60s.
+        await self._reconcile_pending_orders()
+
         # 1b. Drive WS liveness/reconnect: if the WS feed is running but the
         #     socket flapped (the 'socket is already closed' race), force a
         #     fresh streamer + socket so option LTPs flow again. This runs
@@ -792,7 +821,21 @@ class ExecutionEngine:
         # Re-subscribe this key to the WS feed if it's new (armed after
         # engine start). feed.start() is idempotent: it only subscribes
         # keys not already in _ws_subscribed.
-        key = self._get_instrument_key(cat, merged_params)
+        key = await self._get_instrument_key(cat, merged_params)
+        prev_key = self._cat_keys.get(cat.id)
+        if key != prev_key:
+            self._cat_keys[cat.id] = key
+            if prev_key is not None:
+                log.info(
+                    "Re-subscribing catalog to resolved instrument key",
+                    catalog_id=cat.id,
+                    old_key=prev_key,
+                    new_key=key,
+                )
+                try:
+                    await self._feed.start([key])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Re-subscribe failed", catalog_id=cat.id, error=str(e)[:200])
         if key not in getattr(self._feed, "_ws_subscribed", set()):
             await self._feed.start([key])
 
@@ -810,7 +853,7 @@ class ExecutionEngine:
         symbol = self._get_symbol(cat, merged_params)
         security_id = await self._get_security_id(cat, merged_params)
         underlying = (cat.underlying or "NIFTY").upper()
-        instrument_key = self._get_instrument_key(cat, merged_params)
+        instrument_key = await self._get_instrument_key(cat, merged_params)
         ltp = await self._feed.get_ltp(instrument_key, security_id=security_id, symbol=underlying)
         if ltp is None:
             return
@@ -880,6 +923,12 @@ class ExecutionEngine:
                 state["net_qty"] = inst.net_qty
                 state["entry_price"] = inst.entry_price or 0.0
                 state["unrealized_pnl"] = inst.unrealized_pnl or 0.0
+                # audit fix: expose persisted parameters (tp1_hit, _bars_held)
+                # to the plugin and mirror tp1_hit as a top-level state key
+                # — the SLHUNT plugins read both forms.
+                inst_params = dict(inst.parameters or {})
+                state["_params"] = inst_params
+                state["tp1_hit"] = bool(inst_params.get("tp1_hit"))
 
             # Check if a trade was taken today.
             # TradeOrderLedger.created_at is stored in UTC (Postgres
@@ -929,15 +978,34 @@ class ExecutionEngine:
         during a prior window).
         """
         from layers.state.models import UserSubscription, StrategyCatalog
-        from sqlalchemy import select
+        from sqlalchemy import select, distinct
 
-        # Prime the index LTP cache for every distinct underlying so that
-        # _get_instrument_key() has a spot to compute the OTM strike. This
-        # runs only on the first _collect_armed_keys() call (the flag
-        # prevents re-fetching on later calls).
-        if not getattr(self, "_index_ltp_primed", False):
+        # Distinct underlyings among armed catalogs — used to prime the index
+        # LTP cache and re-prime when the spot goes stale.
+        try:
+            async with self._session_factory() as session:
+                result = await session.execute(select(distinct(StrategyCatalog.underlying)))
+                underlyings = [u for (u,) in result.all() if u]
+        except Exception as e:  # noqa: BLE001
+            log.debug("Catalog underlying list failed", error=str(e))
+            underlyings = []
+
+        # Prime (or re-prime) the index LTP cache so that
+        # _get_instrument_key() can auto-resolve OTM option strikes. Prime on
+        # first call, then again whenever the cached spot goes stale (>5 min)
+        # — this lets keys upgrade from a stale label to a real
+        # SEG|numeric_id key as soon as WS index ticks or fresh Yahoo quotes
+        # are available, without a restart.
+        need_prime = not getattr(self, "_index_ltp_primed", False)
+        now = time.time()
+        for u in underlyings:
+            c = _index_ltp_cache.get(u.upper())
+            if not c or (now - c[1]) > 300:
+                need_prime = True
+                break
+        if need_prime:
             self._index_ltp_primed = True
-            await self._prime_index_ltps()
+            await self._prime_index_ltps(underlyings)
 
         keys: List[str] = []
         async with self._session_factory() as session:
@@ -960,43 +1028,46 @@ class ExecutionEngine:
                 cat = cat_res.scalar_one_or_none()
                 if not cat:
                     continue
-                keys.append(self._get_instrument_key(cat))
+                keys.append(await self._get_instrument_key(cat))
         return keys
 
-    async def _prime_index_ltps(self) -> None:
+    async def _prime_index_ltps(self, underlyings: Optional[List[str]] = None) -> None:
         """Fetch index LTPs for all distinct underlyings (NIFTY, SENSEX, ...)
         so the option auto-resolver has a spot to compute strikes.
 
-        Uses the Dhan index poll (free for SENSEX). For NIFTY a free Yahoo
-        fallback is used (Yahoo has no SENSEX ticker, so SENSEX relies on
-        the Dhan poll). Failures are non-fatal — the strategy will just log
-        'no index LTP yet' until the next tick.
+        Uses the Upstox WS cache first (index keys are subscribed at startup;
+        fresh ticks arrive even after the close), then the free Yahoo
+        bootstrap. Never Dhan REST. Failures are non-fatal.
         """
-        from layers.state.models import StrategyCatalog
-        from sqlalchemy import select, distinct
+        if underlyings is None:
+            from layers.state.models import StrategyCatalog
+            from sqlalchemy import select, distinct
 
-        try:
-            async with self._session_factory() as session:
-                result = await session.execute(select(distinct(StrategyCatalog.underlying)))
-                underlyings = [u for (u,) in result.all() if u]
-            for u in underlyings:
-                spot = await self._fetch_index_ltp(u.upper())
-                if spot:
-                    _index_ltp_cache[u.upper()] = (float(spot), time.time())
-                    log.debug("Index LTP primed for option auto-resolve", underlying=u, ltp=spot)
-        except Exception as e:  # noqa: BLE001
-            log.debug("Index LTP priming failed", error=str(e))
+            try:
+                async with self._session_factory() as session:
+                    result = await session.execute(select(distinct(StrategyCatalog.underlying)))
+                    underlyings = [u for (u,) in result.all() if u]
+            except Exception as e:  # noqa: BLE001
+                log.debug("Index LTP priming failed", error=str(e))
+                return
+        for u in underlyings:
+            spot = await self._fetch_index_ltp(u.upper())
+            if spot:
+                _index_ltp_cache[u.upper()] = (float(spot), time.time())
+                log.debug("Index LTP primed for option auto-resolve", underlying=u, ltp=spot)
 
     async def _fetch_index_ltp(self, underlying: str) -> Optional[float]:
-        """Fetch the index LTP for an underlying: Dhan poll first, free
-        Yahoo fallback for NIFTY/SENSEX/BANKNIFTY."""
+        """Index LTP: Upstox WS cache first (index keys are subscribed at
+        startup), then the free Yahoo bootstrap. Never Dhan REST — market
+        data in this app is Upstox WS only."""
         u = underlying.upper()
         try:
-            if self._dhan:
-                spot = await self._dhan.get_index_ltp(u)
-                if spot:
+            # 1. WS cache — fresh tick?
+            if getattr(self._feed, "_ws_running", False) and u in _index_ltp_cache:
+                spot, ts = _index_ltp_cache[u]
+                if spot and (time.time() - ts) < 300:
                     return spot
-            # Yahoo fallback (NIFTY=^NSEI, SENSEX=^BSESN, BANKNIFTY=^NSEI).
+            # 2. Yahoo bootstrap (free) — until WS ticks land.
             if u in ("NIFTY", "SENSEX", "BANKNIFTY") and self._dhan:
                 spot = await self._dhan._yahoo_index_ltp(u)
                 if spot:
@@ -1053,6 +1124,8 @@ class ExecutionEngine:
                         floor_pct=self._floor_pct,
                         catalog_id=cat.id,
                     )
+                    # audit fix #2: count balance-gate blocks for /api/v1/status
+                    self.broker_errors["balance_failed"] += 1
                     return
                 log.debug(
                     "Balance gate passed",
@@ -1064,6 +1137,8 @@ class ExecutionEngine:
                 # Fail-CLOSE: if we can't read the balance, do NOT place the
                 # order. The old code logged 'proceeding' (fail-open) which
                 # allowed unvalidated entries.
+                # audit fix #2: count balance-gate failures for /api/v1/status
+                self.broker_errors["balance_failed"] += 1
                 log.error(
                     "Balance gate check failed — blocking entry (fail-close)",
                     error=str(e),
@@ -1073,7 +1148,7 @@ class ExecutionEngine:
 
         # Place the order via Dhan
         symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        security_id = await self._get_security_id(cat)
         if not security_id:
             # Dhan rejects orders with an empty securityId, so never send
             # one. The id is resolved from the option chain on the next
@@ -1106,7 +1181,8 @@ class ExecutionEngine:
             )
             broker_order_id = order_result.get("broker_order_id", "")
             if order_result.get("status") == "REJECTED":
-                log.error(
+                self.broker_errors["rejected"] += 1
+                log.warning(
                     "Entry order rejected",
                     symbol=symbol,
                     segment=segment,
@@ -1122,8 +1198,36 @@ class ExecutionEngine:
                 catalog_id=cat.id,
             )
         except Exception as e:
-            log.error("Entry order failed", symbol=symbol, error=str(e))
+            # audit fix #9: broker failures logged at WARNING (they are
+            # operationally expected — token expiry, margin, market closed)
+            # and counted for /api/v1/status instead of lost in ERROR noise.
+            self.broker_errors["entry_failed"] += 1
+            log.warning("Entry order failed", symbol=symbol, error=str(e))
             return
+
+        # Confirm the fill from the broker before recording it. The old
+        # code wrote status=FILLED with price=ltp immediately after the
+        # order call, so partial fills / async rejections were booked as
+        # complete fills at a made-up price. Poll the free /orders/history
+        # endpoint until a terminal state (bounded, ~10s).
+        fill = await self._confirm_fill(broker_order_id)
+        fill_price = fill.get("price") or ltp
+        fill_qty = fill.get("filled_qty") or qty
+        if fill["status"] == "REJECTED":
+            self.broker_errors["rejected"] += 1
+            log.warning(
+                "Entry order rejected at broker (post-confirmation)",
+                order_id=broker_order_id,
+            )
+            return
+        if fill["status"] not in ("FILLED", "PARTIAL"):
+            # Not terminal — record PENDING so the next tick can reconcile
+            # instead of pretending the fill happened.
+            log.warning(
+                "Entry order not terminal after polling — recording PENDING",
+                order_id=broker_order_id,
+                status=fill["status"],
+            )
 
         # Create/update StrategyInstance
         async with self._session_factory() as session:
@@ -1143,12 +1247,12 @@ class ExecutionEngine:
                 session.add(inst)
 
             inst.status = "RUNNING"
-            inst.entry_price = ltp
+            inst.entry_price = fill_price
             inst.last_ltp = ltp
-            inst.net_qty = qty if side == "BUY" else -qty
+            inst.net_qty = fill_qty if side == "BUY" else -fill_qty
             inst.unrealized_pnl = 0.0
 
-            # Log the trade
+            # Log the trade with the broker-confirmed fill, not the tick LTP.
             ledger = TradeOrderLedger(
                 user_id=uid,
                 instance_id=instance_id,
@@ -1156,12 +1260,12 @@ class ExecutionEngine:
                 order_id=broker_order_id,
                 symbol=symbol,
                 side=side,
-                quantity=qty,
-                price=ltp,
+                quantity=fill_qty,
+                price=fill_price,
                 order_type="MARKET",
-                status="FILLED",
-                filled_quantity=qty,
-                average_price=ltp,
+                status="PENDING" if fill["status"] == "OPEN" else "FILLED",
+                filled_quantity=fill_qty,
+                average_price=fill_price,
             )
             session.add(ledger)
             await session.commit()
@@ -1170,8 +1274,8 @@ class ExecutionEngine:
         await self._notify(
             uid,
             f"🟢 ENTRY {cat.display_name}\n"
-            f"Side: {side} | Qty: {qty}\n"
-            f"Price: ₹{ltp:,.2f} | Symbol: {symbol}\n"
+            f"Side: {side} | Qty: {fill_qty}\n"
+            f"Price: ₹{fill_price:,.2f} | Symbol: {symbol}\n"
             f"Order: {broker_order_id}",
         )
 
@@ -1212,7 +1316,7 @@ class ExecutionEngine:
             log.warning("Exit skipped: no position qty resolved", instance_id=instance_id)
             return
         symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        security_id = await self._get_security_id(cat)
         if not security_id:
             # Cannot close a position without the contract id; the next tick
             # retries once the option-chain resolver has populated it.
@@ -1238,7 +1342,8 @@ class ExecutionEngine:
             )
             broker_order_id = order_result.get("broker_order_id", "")
             if order_result.get("status") == "REJECTED":
-                log.error(
+                self.broker_errors["rejected"] += 1
+                log.warning(
                     "Exit order rejected",
                     symbol=symbol,
                     segment=segment,
@@ -1254,7 +1359,22 @@ class ExecutionEngine:
                 catalog_id=cat.id,
             )
         except Exception as e:
-            log.error("Exit order failed", symbol=symbol, error=str(e))
+            self.broker_errors["exit_failed"] += 1
+            log.warning("Exit order failed", symbol=symbol, error=str(e))
+            return
+
+        # Confirm the fill from the broker before recording P&L. Same rule
+        # as the entry path: never book P&L at the tick LTP when the real
+        # fill price is available from the free /orders/history endpoint.
+        fill = await self._confirm_fill(broker_order_id)
+        fill_price = fill.get("price") or ltp
+        fill_qty = fill.get("filled_qty") or qty
+        if fill["status"] == "REJECTED":
+            self.broker_errors["exit_failed"] += 1
+            log.warning(
+                "Exit order rejected at broker (post-confirmation) — position still open",
+                order_id=broker_order_id,
+            )
             return
 
         # Update instance P&L
@@ -1267,11 +1387,11 @@ class ExecutionEngine:
                 entry_px = inst.entry_price or 0.0
                 if entry_px > 0:
                     if side == "SELL":
-                        pnl = (ltp - entry_px) * qty
+                        pnl = (fill_price - entry_px) * fill_qty
                     else:
-                        pnl = (entry_px - ltp) * qty
+                        pnl = (entry_px - fill_price) * fill_qty
                     inst.realized_pnl = (inst.realized_pnl or 0.0) + pnl
-                    remaining = abs(inst.net_qty or 0.0) - qty
+                    remaining = abs(inst.net_qty or 0.0) - fill_qty
                     if remaining <= 0:
                         # Full close: reset the instance
                         inst.net_qty = 0.0
@@ -1288,7 +1408,18 @@ class ExecutionEngine:
                         inst.net_qty = remaining if (inst.net_qty or 0.0) > 0 else -remaining
                     inst.last_ltp = ltp
 
-                    # Log the trade
+                    # audit fix #1: persist tp1_hit into parameters so the next
+                    # tick sees the staged-exit state. Without this merge+commit
+                    # the plugin re-evaluates TP1 on every tick and either
+                    # double-exits or never advances to TP2.
+                    params = dict(inst.parameters or {})
+                    if signal.get("tp1_hit"):
+                        params["tp1_hit"] = True
+                    if remaining <= 0:
+                        params.pop("tp1_hit", None)
+                    inst.parameters = params
+
+                    # Log the trade with the broker-confirmed fill price/qty.
                     ledger = TradeOrderLedger(
                         user_id=uid,
                         instance_id=instance_id,
@@ -1296,12 +1427,12 @@ class ExecutionEngine:
                         order_id=broker_order_id,
                         symbol=symbol,
                         side=side,
-                        quantity=qty,
-                        price=ltp,
+                        quantity=fill_qty,
+                        price=fill_price,
                         order_type="MARKET",
-                        status="FILLED",
-                        filled_quantity=qty,
-                        average_price=ltp,
+                        status="PENDING" if fill["status"] == "OPEN" else "FILLED",
+                        filled_quantity=fill_qty,
+                        average_price=fill_price,
                         pnl=pnl,
                     )
                     session.add(ledger)
@@ -1312,15 +1443,127 @@ class ExecutionEngine:
                     await self._notify(
                         uid,
                         f"{emoji} EXIT {cat.display_name}\n"
-                        f"Side: {side} | Qty: {qty}\n"
-                        f"Price: ₹{ltp:,.2f} | P&L: {pnl:+,.2f}\n"
+                        f"Side: {side} | Qty: {fill_qty}\n"
+                        f"Price: ₹{fill_price:,.2f} | P&L: {pnl:+,.2f}\n"
                         f"Order: {broker_order_id}",
                     )
 
     # ------------------------------------------------------------------
-    # Plugin loading
+    # PENDING order reconciliation
     # ------------------------------------------------------------------
 
+    _RECONCILE_INTERVAL_S = 60.0
+
+    async def _reconcile_pending_orders(self) -> None:
+        """Resolve TradeOrderLedger rows stuck in PENDING.
+
+        Polls the free Dhan /orders/history endpoint for each open PENDING
+        row at most once per interval and finalizes it: FILLED rows update
+        price/qty and instance P&L; REJECTED/CANCELLED rows mark the ledger
+        and clear the instance position so a later tick can retry safely.
+        """
+        now = time.time()
+        if now - getattr(self, "_last_reconcile_ts", 0.0) < self._RECONCILE_INTERVAL_S:
+            return
+        self._last_reconcile_ts = now
+
+        if not self._dhan:
+            return
+        from layers.state.models import StrategyInstance, TradeOrderLedger
+        from sqlalchemy import select
+
+        try:
+            async with self._session_factory() as session:
+                result = await session.execute(
+                    select(TradeOrderLedger).where(TradeOrderLedger.status == "PENDING")
+                )
+                pending = result.scalars().all()
+                for row in pending:
+                    try:
+                        st = await self._dhan.get_order_status(row.order_id)
+                        state = str(st.get("status") or "").upper()
+                        raw = st.get("raw") or {}
+                    except Exception as e:
+                        log.debug("Reconcile poll failed", order_id=row.order_id, error=str(e))
+                        continue
+
+                    if state == "CLOSED":
+                        try:
+                            price = float(raw.get("averageTradedPrice") or raw.get("averagePrice") or 0)
+                            filled = int(float(raw.get("tradedQuantity") or 0))
+                        except (TypeError, ValueError):
+                            price, filled = 0.0, 0
+                        if not (price and filled):
+                            continue
+                        row.status = "FILLED"
+                        row.filled_quantity = filled
+                        row.average_price = price
+                        row.price = price
+                        await self._finalize_pending_fill(session, row, price, filled)
+                    elif state in ("CANCELLED", "REJECTED"):
+                        row.status = "CANCELLED" if state == "CANCELLED" else "REJECTED"
+                        await self._clear_pending_instance(session, row)
+                        log.info(
+                            "Reconciled dead PENDING order",
+                            order_id=row.order_id,
+                            status=state,
+                        )
+                await session.commit()
+        except Exception as e:
+            log.warning("PENDING reconciliation failed", error=str(e))
+
+    async def _finalize_pending_fill(self, session, row, price: float, filled: int) -> None:
+        """Book P&L and instance state for a late-confirmed fill."""
+        from layers.state.models import StrategyInstance
+        from sqlalchemy import select
+
+        result = await session.execute(
+            select(StrategyInstance).where(StrategyInstance.instance_id == row.instance_id)
+        )
+        inst = result.scalar_one_or_none()
+        if not inst:
+            return
+        entry_px = inst.entry_price or 0.0
+        if entry_px > 0:
+            pnl = (price - entry_px) * filled if row.side == "SELL" else (entry_px - price) * filled
+            inst.realized_pnl = (inst.realized_pnl or 0.0) + pnl
+            row.pnl = pnl
+        if row.side == "BUY":
+            inst.net_qty = (inst.net_qty or 0.0) + filled
+            inst.entry_price = price
+            inst.status = "RUNNING"
+        else:
+            remaining = abs(inst.net_qty or 0.0) - filled
+            if remaining <= 0:
+                inst.net_qty = 0.0
+                inst.unrealized_pnl = 0.0
+                inst.status = "IDLE"
+                params = dict(inst.parameters or {})
+                params.pop("tp1_hit", None)
+                inst.parameters = params
+            else:
+                inst.net_qty = remaining if (inst.net_qty or 0.0) > 0 else -remaining
+        log.info("Reconciled late fill", order_id=row.order_id, price=price, filled=filled)
+
+    async def _clear_pending_instance(self, session, row) -> None:
+        """Clear instance position after a dead order (safe retry)."""
+        from layers.state.models import StrategyInstance
+        from sqlalchemy import select
+
+        result = await session.execute(
+            select(StrategyInstance).where(StrategyInstance.instance_id == row.instance_id)
+        )
+        inst = result.scalar_one_or_none()
+        if not inst:
+            return
+        if row.side == "BUY" and inst.status == "RUNNING" and not inst.realized_pnl:
+            inst.net_qty = 0.0
+            inst.status = "IDLE"
+            inst.entry_price = 0.0
+
+    # ------------------------------------------------------------------
+    # Plugin loading
+    # ------------------------------------------------------------------
     # Maps catalog strategy IDs to their actual plugin file in catalog/
     _PLUGIN_MAP = {
         "NIFTY101": "orb_invalidation_strategy_v6e",
@@ -1330,8 +1573,14 @@ class ExecutionEngine:
         "SENSEX102": "sensex_slhunt_reversal",
     }
 
-    def _get_plugin(self, instance_id: str, cat) -> Optional[Any]:
-        """Load or return a cached StrategyPlugin instance."""
+    def _get_plugin(
+        self, instance_id: str, cat, custom_params: Optional[dict] = None
+    ) -> Optional[Any]:
+        """Load or return a cached StrategyPlugin instance.
+
+        Per-user subscription custom_params are merged ON TOP of catalog
+        default_params (they were silently ignored before).
+        """
         if instance_id in self._plugins:
             return self._plugins[instance_id]
 
@@ -1352,8 +1601,10 @@ class ExecutionEngine:
             # and StrategyPlugin may be absent on some plugins — handle it in
             # the except below. B009 is a false-positive here.
             plugin_cls = getattr(module, "StrategyPlugin")  # noqa: B009
-            # Merge default_params with any subscription overrides
+            # Merge default_params ← per-user subscription overrides.
             params = dict(cat.default_params or {})
+            if custom_params:
+                params.update(custom_params)
             # Armed strategies are expected to take entries automatically when
             # a valid signal fires. ORB v6e, ORB v2, and universal_momentum_straddle
             # gate their entry branches on this flag — it was never set, making
@@ -1393,7 +1644,10 @@ class ExecutionEngine:
         the silent cause of "no trade ever fills".
         """
         if params is None:
-            params = cat.default_params or {}
+            # Work on a COPY: mutating the shared ORM object's default_params
+            # without a commit is a latent side-effect bug (audit item #1).
+            # The _security_id_cache already persists resolutions in-process.
+            params = dict(cat.default_params or {})
         sid = str(params.get("security_id", "") or "")
         if sid:
             return sid
@@ -1410,76 +1664,68 @@ class ExecutionEngine:
                 expiry = first_leg.get("expiry", expiry)
                 option_type = str(first_leg.get("option_type", option_type) or option_type).upper()
         if not strike or not expiry:
-            _log_throttled(
-                f"no_sid:{cat.id}",
-                "warning",
-                "security_id unset and no strike/expiry to resolve",
-                catalog_id=cat.id,
-                params_keys=list(params.keys()),
-            )
-            return ""
-        # Cache resolved ids in a process-local dict (keyed by
-        # (segment, expiry, strike, option_type)) — this helper is called
-        # from sync paths on the running event loop, so it cannot await;
-        # the async resolver below schedules the lookup and remembers the
-        # result for the next call.
-        cache_key = (self._get_segment(cat), str(expiry), float(strike), option_type)
+            # Params carry no strike/expiry (freshly seeded catalog rows) —
+            # auto-resolve the OTM contract from the live index LTP, then
+            # look the Dhan securityId up in the public scrip master.
+            auto_strike, auto_expiry, auto_sid = await self._auto_contract(cat, option_type)
+            if not auto_strike:
+                _log_throttled(
+                    f"no_sid:{cat.id}",
+                    "warning",
+                    "security_id unset and contract could not be auto-resolved (no index LTP yet)",
+                    catalog_id=cat.id,
+                    params_keys=list(params.keys()),
+                )
+                return ""
+            strike, expiry = auto_strike, auto_expiry
+            # Define cache_key here so it's available for the auto_sid caching below
+            underlying_code = (cat.underlying or "NIFTY").upper()
+            cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
+            if auto_sid:
+                _security_id_cache[cache_key] = auto_sid
+                params["security_id"] = auto_sid
+                return auto_sid
+        else:
+            # Cache resolved ids in a process-local dict (keyed by
+            # (segment, underlying, expiry, strike, option_type)) — including
+            # underlying prevents cross-underlying collisions when two underlyings
+            # share the same expiry+strike+type tuple.
+            underlying_code = (cat.underlying or "NIFTY").upper()
+            cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
         if cache_key in _security_id_cache:
             params["security_id"] = _security_id_cache[cache_key]
             return _security_id_cache[cache_key]
-        loop = None
+        # 1. Public Dhan scrip master — free instrument metadata, no Data API
+        #    plan needed, not a quote endpoint. Runs in a thread so the first
+        #    ~1-2s CSV download doesn't block the event loop.
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is None:
-            # No running loop — safe to block briefly on a fresh one.
-            from layers.brokers.dhan_client import DhanClient
-
-            async def _resolve_once() -> str:
-                client = DhanClient(client_id="", access_token="")
-                sec_id = await client._resolve_option_security_id(
-                    self._get_segment(cat), str(expiry), float(strike), option_type
-                )
-                await client.close()
-                return sec_id or ""
-
-            try:
-                sec_id = asyncio.run(_resolve_once())
-            except Exception as e:
-                log.warning("security_id resolve failed", catalog_id=cat.id, error=str(e))
-                return ""
-            if sec_id:
-                _security_id_cache[cache_key] = sec_id
-                params["security_id"] = sec_id
+            sec_id = await asyncio.to_thread(
+                _dhan_security_id, underlying_code, str(expiry), float(strike), option_type
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("security_id scrip-master lookup failed", catalog_id=cat.id, error=str(e))
+            sec_id = None
+        if sec_id:
+            _security_id_cache[cache_key] = sec_id
+            params["security_id"] = sec_id
             return sec_id
-        # On the running loop: schedule the resolve and return the cached
-        # value if already known; otherwise return "" for this call and let
-        # the next tick (1s later) pick up the resolved id. The async
-        # callback stores the result in the shared cache.
+        # 2. Dhan option-chain REST endpoint (needs an active Data API plan;
+        #    fallback only for instruments absent from the scrip master).
+        client = self._dhan  # authenticated DhanClient from main.py
+        if client is None:
+            log.warning("security_id resolve skipped: no Dhan client", catalog_id=cat.id)
+            return ""
         try:
-            from layers.brokers.dhan_client import DhanClient
-
-            client = self._dhan  # authenticated DhanClient from main.py
-
-            async def _resolve_async() -> None:
-                if client is None:
-                    return
-                sec_id = await client._resolve_option_security_id(
-                    self._get_segment(cat), str(expiry), float(strike), option_type
-                )
-                if sec_id and cache_key not in _security_id_cache:
-                    _security_id_cache[cache_key] = sec_id
-                    log.info(
-                        "security_id resolved via option chain",
-                        catalog_id=cat.id,
-                        security_id=sec_id,
-                    )
-
-            loop.create_task(_resolve_async())
+            sec_id = await client._resolve_option_security_id(
+                self._get_segment(cat), str(expiry), float(strike), option_type
+            )
         except Exception as e:
-            log.warning("security_id resolve deferred", catalog_id=cat.id, error=str(e))
-        return ""
+            log.warning("security_id resolve failed", catalog_id=cat.id, error=str(e))
+            return ""
+        if sec_id:
+            _security_id_cache[cache_key] = sec_id
+            params["security_id"] = sec_id
+        return sec_id
 
     def _get_segment(self, cat) -> str:
         """Return the Dhan exchange_segment for this catalog entry.
@@ -1491,7 +1737,66 @@ class ExecutionEngine:
             return "BSE_FNO"
         return "NSE_FNO"
 
-    def _get_instrument_key(self, cat, params: Optional[dict] = None) -> str:
+    def _get_upstox_segment(self, cat) -> str:
+        """Upstox segment for the catalog entry (NSE_FO / BSE_FO).
+
+        Mirrors `_get_segment` but uses Upstox's segment codes, which is
+        what the WS V3 feed and /v3/market-quote expect.
+        """
+        seg = (cat.segment or "").replace("_FNO", "_FO")
+        if not seg:
+            seg = "BSE_FO" if (cat.underlying or "").upper().startswith("SENSEX") else "NSE_FO"
+        return seg
+
+    async def _auto_contract(self, cat, option_type: str) -> tuple:
+        """Auto-resolve ``(strike, expiry, dhan_security_id)`` for a catalog
+        entry whose params carry no strike/expiry, using:
+
+        - the Upstox WS index LTP (primed at startup) for the OTM strike
+        - the live Upstox instruments index for a real, tradable expiry
+        - the public Dhan scrip master for the numeric securityId
+
+        Returns ``(0.0, "", None)`` when nothing can be resolved yet — the
+        caller then hands out a label key that the WS drops until data lands.
+        """
+        underlying = (cat.underlying or "NIFTY").upper()
+        segment = self._get_upstox_segment(cat)
+        if not self._auto_resolve_index_ltp(underlying):
+            return 0.0, "", None
+        index_ltp = _index_ltp_cache.get(underlying, (0.0, 0))[0]
+        if index_ltp <= 0:
+            return 0.0, "", None
+        strike = _compute_option_strike(index_ltp, underlying, option_type)
+        expiry = (
+            _expiry_from_index(segment, underlying, option_type)
+            or _next_weekly_expiry(underlying, 5)
+        )
+        cache_key = (
+            segment,
+            underlying,
+            option_type.upper(),
+            datetime.now(IST).date().isoformat(),
+        )
+        if cache_key not in _auto_contract_cache:
+            sid = None
+            try:
+                sid = await asyncio.to_thread(
+                    _dhan_security_id,
+                    underlying,
+                    str(expiry),
+                    float(strike),
+                    option_type.upper(),
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "security_id lookup failed",
+                    catalog_id=getattr(cat, "id", None),
+                    error=str(e),
+                )
+            _auto_contract_cache[cache_key] = (float(strike), str(expiry), sid)
+        return tuple(_auto_contract_cache[cache_key])
+
+    async def _get_instrument_key(self, cat, params: Optional[dict] = None) -> str:
         """Best-effort Upstox instrument key.
 
         The Upstox WS V3 and REST quotes endpoints both use "SEGMENT|numeric_id"
@@ -1502,10 +1807,7 @@ class ExecutionEngine:
         if params is None:
             params = cat.default_params or {}
         underlying = cat.underlying or "NIFTY"
-        segment = cat.segment
-        if not segment:
-            segment = "BSE_FO" if underlying.upper().startswith("SENSEX") else "NSE_FO"
-        segment = segment.replace("_FNO", "_FO")
+        segment = self._get_upstox_segment(cat)
         # strike may be at top level or inside a nested legs[0] structure.
         strike = params.get("strike", 0)
         if not strike and params.get("legs"):
@@ -1534,16 +1836,34 @@ class ExecutionEngine:
         # For SENSEX the index LTP comes from the Dhan poll (Yahoo has no
         # free SENSEX ticker); NIFTY uses the free Yahoo source.
         if self._auto_resolve_index_ltp(underlying):
-            cached_key = _auto_key_cache.get((segment, underlying, option_type.upper()))
+            today = datetime.now(IST).date().isoformat()
+            cache_key = (segment, underlying.upper(), option_type.upper(), today)
+            cached_key = _auto_key_cache.get(cache_key)
             if cached_key:
                 return cached_key
-            index_ltp = _index_ltp_cache.get(underlying.upper(), (0, 0))[0]
-            auto_strike = _compute_option_strike(index_ltp, underlying, option_type)
-            auto_expiry = _next_weekly_expiry(underlying, 5)
-            auto_key = _resolve_option_key(
-                underlying, segment, option_type, auto_strike, auto_expiry, index_ltp=index_ltp
-            )
-            _auto_key_cache[(segment, underlying, option_type.upper())] = auto_key
+            auto_strike, auto_expiry, auto_sid = await self._auto_contract(cat, option_type)
+            if not auto_strike:
+                log.warning(
+                    "Index LTP not fresh — option key unresolved for catalog",
+                    catalog_id=cat.id,
+                    underlying=underlying,
+                    segment=segment,
+                    option_type=option_type,
+                )
+                return f"{segment}|{strike}_{underlying}_{option_type}"
+            auto_key = _resolve_option_key(underlying, segment, option_type, auto_strike, auto_expiry)
+            # Only cache real WS keys — a label is silently dropped by the
+            # Upstox WS server, so never hand one out as "resolved".
+            if auto_key.startswith(f"{segment}|") and auto_key.split("|")[1].isdigit():
+                _auto_key_cache[cache_key] = auto_key
+            else:
+                log.warning(
+                    "Auto-resolved option key is a label — WS will drop it",
+                    segment=segment,
+                    underlying=underlying,
+                    option_type=option_type,
+                    key=auto_key,
+                )
             log.info(
                 "Auto-resolved option key",
                 segment=segment,
@@ -1551,7 +1871,7 @@ class ExecutionEngine:
                 option_type=option_type,
                 strike=auto_strike,
                 expiry=auto_expiry,
-                index_ltp=index_ltp,
+                index_ltp=_index_ltp_cache.get(underlying.upper(), (0, 0))[0],
                 instrument_key=auto_key,
             )
             return auto_key
@@ -1600,3 +1920,63 @@ class ExecutionEngine:
             log.info("Trade notification", user_id=str(uid), text=text[:200])
         except Exception as e:
             log.warning("Notification failed", error=str(e))
+
+    # ------------------------------------------------------------------
+    # Fill confirmation (broker-verified fills)
+    # ------------------------------------------------------------------
+
+    _FILL_POLL_ATTEMPTS = 10
+    _FILL_POLL_INTERVAL_S = 1.0
+    _DHAN_TERMINAL_STATES = {"CLOSED", "CANCELLED", "REJECTED"}
+
+    async def _confirm_fill(self, broker_order_id: str) -> Dict[str, Any]:
+        """Poll the free Dhan /orders/history endpoint until the order
+        reaches a terminal state, and return the REAL fill price/qty.
+
+        Returns {"status", "price", "filled_qty"}. Falls back to
+        status=UNKNOWN with price=None so callers can record PENDING
+        instead of inventing a fill. Never uses a chargeable endpoint.
+        """
+        if not self._dhan or not broker_order_id:
+            return {"status": "UNKNOWN", "price": None, "filled_qty": 0}
+        for attempt in range(self._FILL_POLL_ATTEMPTS):
+            try:
+                st = await self._dhan.get_order_status(broker_order_id)
+            except Exception as e:
+                log.warning(
+                    "Fill confirmation poll failed",
+                    order_id=broker_order_id,
+                    attempt=attempt + 1,
+                    error=str(e),
+                )
+                st = {"status": "UNKNOWN"}
+            state = str(st.get("status") or "").upper()
+            raw = st.get("raw") or {}
+            if state in self._DHAN_TERMINAL_STATES:
+                if state in ("REJECTED", "CANCELLED"):
+                    return {"status": "REJECTED", "price": None, "filled_qty": 0}
+                try:
+                    price = float(
+                        raw.get("averageTradedPrice") or raw.get("averagePrice") or 0
+                    ) or None
+                    filled = int(
+                        float(raw.get("tradedQuantity") or raw.get("filledQty") or 0)
+                    )
+                except (TypeError, ValueError):
+                    price, filled = None, 0
+                return {
+                    "status": "FILLED" if (filled or price) else "UNKNOWN",
+                    "price": price,
+                    "filled_qty": filled,
+                }
+            await asyncio.sleep(self._FILL_POLL_INTERVAL_S)
+        # Bounded retries exhausted — not terminal yet; report what we know
+        # so callers record PENDING and reconcile on a later tick.
+        try:
+            st = await self._dhan.get_order_status(broker_order_id)
+            raw = st.get("raw") or {}
+            price = float(raw.get("averageTradedPrice") or 0) or None
+            filled = int(float(raw.get("tradedQuantity") or 0))
+        except Exception:
+            price, filled = None, 0
+        return {"status": "OPEN", "price": price, "filled_qty": filled}

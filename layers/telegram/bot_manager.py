@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import urllib.request
 from functools import partial
 from typing import TYPE_CHECKING, Optional
@@ -24,6 +25,19 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+
+_DEBUG_POLLS = os.environ.get("TRADING_BOT_DEBUG", "") == "1"
+
+
+def _dbg(*args, **kwargs):
+    """Debug print, gated behind TRADING_BOT_DEBUG=1 (audit fix #6).
+
+    The manual poll loop previously printed every poll tick/update to
+    stdout unconditionally, flooding Coolify logs with per-second noise
+    (and token prefixes).
+    """
+    if _DEBUG_POLLS:
+        print(*args, **kwargs)
 
 # Menu commands shown in Telegram's command menu
 MENU_COMMANDS = [
@@ -297,7 +311,7 @@ class BotManager:
             if isinstance(app.handlers, dict)
             else len(app.handlers)
         )
-        print(f"HANDLERS_SYNC_REGISTERED count={handler_count} token={token[:10]}", flush=True)
+        _dbg(f"HANDLERS_SYNC_REGISTERED count={handler_count} token={token[:10]}", flush=True)
         log.info("Handlers registered synchronously", token_prefix=token[:10], count=handler_count)
 
         # Initialize (makes app.bot available)
@@ -387,12 +401,12 @@ class BotManager:
             # Network diagnostic: verify api.telegram.org is reachable
             try:
                 diag_resp = await client.get(f"https://api.telegram.org/bot{token}/getMe")
-                print(
+                _dbg(
                     f"NET_DIAG getMe HTTP {diag_resp.status_code} body={diag_resp.text[:200]}",
                     flush=True,
                 )
             except Exception as diag_err:
-                print(f"NET_DIAG FAIL: {type(diag_err).__name__}: {diag_err}", flush=True)
+                _dbg(f"NET_DIAG FAIL: {type(diag_err).__name__}: {diag_err}", flush=True)
                 log.warning("Network diagnostic to api.telegram.org failed", error=str(diag_err))
 
             poll_count = 0
@@ -411,14 +425,14 @@ class BotManager:
                 poll_count += 1
                 current_offset = initial_offset if poll_count == 1 else offset
                 if poll_count <= 5 or poll_count % 20 == 0:
-                    print(f"MANUAL_POLL tick #{poll_count} offset={current_offset}", flush=True)
+                    _dbg(f"MANUAL_POLL tick #{poll_count} offset={current_offset}", flush=True)
                 try:
                     resp = await client.get(
                         f"{base_url}/bot{token}/getUpdates",
                         params={"offset": current_offset, "timeout": 1},
                     )
                     if poll_count <= 5:
-                        print(
+                        _dbg(
                             f"MANUAL_POLL HTTP {resp.status_code} headers={dict(resp.headers)} body={resp.text[:300]}",
                             flush=True,
                         )
@@ -428,7 +442,7 @@ class BotManager:
                         consecutive_409 += 1
                         backoff = min(consecutive_409 * 3, 30)  # 3s, 6s, 9s, ... up to 30s
                         if poll_count <= 10:
-                            print(
+                            _dbg(
                                 f"MANUAL_POLL 409 (conflict) — backing off {backoff}s (consecutive={consecutive_409})",
                                 flush=True,
                             )
@@ -436,7 +450,7 @@ class BotManager:
                         # so we stop fighting the token holder. The app itself
                         # keeps running; only this token's manual poll stops.
                         if consecutive_409 >= YIELD_AFTER_CONFLICTS:
-                            print(
+                            _dbg(
                                 f"MANUAL_POLL YIELD: {consecutive_409} consecutive 409s on "
                                 f"token {token[:10]}… — another poller owns it; stopping this "
                                 f"poll loop so we stop fighting. App stays up; call start_bot() "
@@ -457,7 +471,7 @@ class BotManager:
                     data = resp.json()
                     updates = data.get("result", [])
                     if updates:
-                        print(
+                        _dbg(
                             f"MANUAL_POLL got {len(updates)} updates, first_id={updates[0].get('update_id')}",
                             flush=True,
                         )
@@ -466,7 +480,7 @@ class BotManager:
                         update_id = update.get("update_id", 0)
                         offset = update_id + 1
                         msg_text = update.get("message", {}).get("text", "")
-                        print(
+                        _dbg(
                             f"MANUAL_POLL processing update_id={update_id} text={msg_text!r}",
                             flush=True,
                         )
@@ -475,7 +489,7 @@ class BotManager:
                         from telegram import Update as PTBUpdate
 
                         ptb_update = PTBUpdate.de_json(update, bot=app.bot)
-                        print(
+                        _dbg(
                             f"MANUAL_POLL de_json ok type={type(ptb_update).__name__} has_cmd={ptb_update.message is not None}",
                             flush=True,
                         )
@@ -485,13 +499,13 @@ class BotManager:
                         proc_err = None
                         try:
                             await app.process_update(ptb_update)
-                            print(
+                            _dbg(
                                 f"MANUAL_POLL process_update complete for text={msg_text!r}",
                                 flush=True,
                             )
                         except Exception as _pe:
                             proc_err = _pe
-                            print(
+                            _dbg(
                                 f"MANUAL_POLL PROCESS_ERROR text={msg_text!r} err={proc_err}",
                                 flush=True,
                             )
@@ -549,12 +563,12 @@ class BotManager:
                                             headers={"Content-Type": "application/json"},
                                         )
                                         with urllib.request.urlopen(fb_req, timeout=10) as fb_resp:
-                                            print(
+                                            _dbg(
                                                 f"MANUAL_POLL fallback sent for /{cmd_name} status={fb_resp.status_code}",
                                                 flush=True,
                                             )
                             except Exception as fb_err:
-                                print(
+                                _dbg(
                                     f"MANUAL_POLL fallback failed for /{cmd_name}: {fb_err}",
                                     flush=True,
                                 )

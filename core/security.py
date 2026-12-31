@@ -20,6 +20,56 @@ log = structlog.get_logger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _is_production() -> bool:
+    """audit fix #5: True when the process should treat the environment as
+    production, where unsafe fallbacks are forbidden."""
+    import os as _os
+
+    env = _os.environ.get("APP_ENV", _os.environ.get("ENVIRONMENT", "")).lower()
+    return env in ("production", "prod")
+
+
+def check_production_security() -> None:
+    """Refuse to start with insecure configuration in production.
+
+    - MASTER_ENCRYPTION_KEY must be set: without it, Fernet uses an
+      ephemeral per-process key, so credentials encrypted before a
+      redeploy (or in another replica) become undecryptable.
+    - Credential files (coolify.env in known mount paths) must not be
+      world/group-readable when they exist.
+    """
+    import os as _os
+    import stat
+
+    if not _is_production():
+        return
+
+    if not settings.master_encryption_key:
+        log.error(
+            "Refusing to start: MASTER_ENCRYPTION_KEY is not set in production. "
+            "Set it via env (32-byte base64 Fernet key) before starting."
+        )
+        raise RuntimeError("MASTER_ENCRYPTION_KEY must be set in production")
+
+    for path in (
+        "/app/coolify.env",
+        "/opt/data/trading-engine/coolify.env",
+        "/opt/data/secrets/coolify.env",
+    ):
+        if not _os.path.exists(path):
+            continue
+        mode = stat.S_IMODE(_os.stat(path).st_mode)
+        if mode & (stat.S_IWOTH | stat.S_IRGRP | stat.S_IWGRP):
+            log.error(
+                "Refusing to start: credential file %s is group/world accessible (mode %o). "
+                "Fix with chmod 600 %s",
+                path,
+                mode,
+                path,
+            )
+            raise RuntimeError(f"credential file {path} must not be group/world accessible")
+
+
 def _get_fernet() -> Fernet:
     """Get or create Fernet cipher from MASTER_ENCRYPTION_KEY env.
 

@@ -80,6 +80,17 @@ echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] entrypoint booting (uvicorn supervised)"
 run_supervised uvicorn python3 -m uvicorn core.main:app --host 0.0.0.0 --port 8000 --workers 1 &
 UVICORN_SUP_PID=$!
 
+# audit fix #10: forward SIGTERM/SIGINT to the supervised uvicorn so Docker
+# stop / Coolify restart triggers a clean shutdown (lifespan yield runs,
+# DB pool disposes, Telegram bot stops). Without this, SIGTERM kills only
+# the entrypoint shell and uvicorn gets SIGKILL after the grace period.
+_cleanup() {
+    echo "[entrypoint] received signal, forwarding to uvicorn supervisor pid=${UVICORN_SUP_PID}" >&2
+    kill -TERM "$UVICORN_SUP_PID" 2>/dev/null || true
+    wait "$UVICORN_SUP_PID" 2>/dev/null || true
+}
+trap _cleanup TERM INT
+
 # Phase 2: full requirements from wheelhouse
 echo "[entrypoint] phase 2: full requirements" >&2
 if [ -f /app/requirements.txt ]; then

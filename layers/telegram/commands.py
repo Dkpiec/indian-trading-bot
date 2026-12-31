@@ -47,17 +47,7 @@ def register_handlers(app: Application, bot_manager: BotManager) -> None:
     # Debug catch-all: logs EVERY update before command handlers see it
     async def _debug_catch_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id if update.effective_chat else "?"
-        text = update.message.text if update.message else "(non-text)"
-        print(
-            f"DEBUG_CATCH_ALL_PRINT: chat_id={chat_id} text={text[:80]} update_id={update.update_id}",
-            flush=True,
-        )
-        log.info(
-            "DEBUG_CATCH_ALL received update",
-            chat_id=chat_id,
-            text=text[:80],
-            update_id=update.update_id,
-        )
+        log.info("Telegram update received", chat_id=chat_id, update_id=update.update_id)
 
     app.add_handler(MessageHandler(filters.ALL, _debug_catch_all), group=-1)
 
@@ -1587,72 +1577,48 @@ async def _run_refresh_in_background(
     creds: dict,
     query,
 ) -> None:
-    """Run the refresh script in a background task and notify the chat on completion."""
-    import subprocess
+    """Trigger DhanClient hot-reload of the token from disk sources.
 
-    script_map = {
-        "dhan": ["/opt/data/.venv/bin/python", "/opt/data/scripts/dhan-renew.py", "--force"],
-        "fyers": [
-            "/opt/data/.venv/bin/python",
-            "/opt/data/scripts/fyers_headless_auth.py",
-            "--force",
-        ],
-        "upstox": None,  # Upstox uses env-var based tokens, no TOTP refresh script
-    }
+    The secrets mount is read-only inside the container, so a full token
+    renewal CANNOT run here — that is the host-side daily cron's job
+    (dhan-renew.py). What we can do inside the app is force the DhanClient
+    to re-scan every token source (env + disk files) and swap in the
+    freshest valid token, which is exactly what was missing when the
+    refresh cron wrote a new token but the app kept the stale one.
+    """
+    if not update.callback_query:
+        return
+    query = update.callback_query
 
-    cmd = script_map.get(broker)
-    if cmd is None:
+    bot_mgr = context.bot_data.get("bot_manager")
+    dhan_client = getattr(bot_mgr, "_app_state_dhan_client", None)
+    if dhan_client is None:
         await query.edit_message_text(
-            f"⚠️ {SUPPORTED_BROKERS[broker]['name']} does not support TOTP refresh.\n"
-            f"Tokens are managed via environment variables."
+            "❌ Dhan client is not initialized in this process — nothing to reload.\n"
+            "Check the app startup logs for the DhanClient init error."
         )
         return
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd="/opt/data",
-        )
-        # Poll for completion up to 300s
-        for _ in range(60):
-            await asyncio.sleep(5)
-            if proc.poll() is not None:
-                break
-        else:
-            proc.kill()
-            await query.edit_message_text(
-                f"❌ {SUPPORTED_BROKERS[broker]['name']} refresh timed out (5 min) and was killed."
-            )
-            return
+    old_exp = dhan_client._jwt_exp(dhan_client._access_token)
+    dhan_client._maybe_reload_token(force=True)
+    new_exp = dhan_client._jwt_exp(dhan_client._access_token)
 
-        stdout = str(proc.stdout.read()) if proc.stdout is not None else ""
-        stderr = str(proc.stderr.read()) if proc.stderr is not None else ""
-
-        if proc.returncode == 0:
-            combined = stdout + stderr
-            summary_lines = [l for l in combined.split("\n") if l.strip()][-3:]
-            summary = "\n".join(summary_lines) if summary_lines else "Refresh complete."
-            await query.edit_message_text(
-                f"✅ *{SUPPORTED_BROKERS[broker]['name']}* token refreshed successfully.\n\n"
-                f"```\n{summary}\n```\n\n"
-                f"Check /tokenstatus to confirm.",
-                parse_mode="Markdown",
-            )
-        else:
-            err_text = (stderr or stdout).strip()[-500:]
-            await query.edit_message_text(
-                f"❌ *{SUPPORTED_BROKERS[broker]['name']}* refresh failed:\n"
-                f"```\n{err_text}\n```",
-                parse_mode="Markdown",
-            )
-
-    except Exception as e:
+    if new_exp <= old_exp:
         await query.edit_message_text(
-            f"❌ Refresh error for {SUPPORTED_BROKERS[broker]['name']}: {e}"
+            "ℹ️ No fresher Dhan token found among the mounted sources.\n"
+            "A full renewal must run host-side via the daily cron\n"
+            "(secrets mount is read-only inside the container).\n"
         )
+        return
+
+    exp_dt = datetime.fromtimestamp(new_exp, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC"
+    )
+    await query.edit_message_text(
+        f"✅ Dhan token hot-reloaded. New expiry: `{exp_dt}`\n"
+        "Check /tokenstatus to confirm.",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_broker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1685,106 +1651,6 @@ async def cmd_broker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "🏦 Select active broker:",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
-
-
-async def cmd_refresh_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Trigger Dhan token refresh via the renewal script and redeploy."""
-    if not update.message:
-        return
-
-    await update.message.reply_text("🔄 Refreshing Dhan access token...")
-
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            ["/opt/data/.venv/bin/python", "/opt/data/scripts/dhan-renew.py", "--force"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd="/opt/data",
-        )
-        output = result.stdout.strip()
-        if result.returncode != 0:
-            err = result.stderr.strip() or output
-            await update.message.reply_text(f"❌ Token refresh failed:\n{err[-500:]}")
-            return
-
-        # Extract key info from output
-        lines = [l for l in output.split("\n") if l.strip()]
-        summary = "\n".join(lines[-3:]) if lines else "Token refreshed."
-
-        # Hot-swap the token in the running DhanClient instance so API
-        # calls work immediately without waiting for a container restart.
-        # dhan-renew.py writes to /opt/data/secrets/coolify.env; parse
-        # the fresh token and inject it into every live client reference.
-        hot_swap_ok = False
-        try:
-            import re as _re
-
-            env_path = "/opt/data/secrets/coolify.env"
-            with open(env_path) as _fh:
-                _raw = _fh.read()
-            _m = _re.search(r"^DHAN_ACCESS_TOKEN=(.+)$", _raw, _re.MULTILINE)
-            if _m:
-                _new_tok = _m.group(1).strip().strip("'\"")
-                if _new_tok:
-                    # Update every known reference to the DhanClient
-                    bot_mgr = context.bot_data.get("bot_manager")
-                    swapped = []
-                    for attr in ("_app_state_dhan_client", "dhan_client"):
-                        client = getattr(bot_mgr, attr, None)
-                        if client is not None and hasattr(client, "_access_token"):
-                            client._access_token = _new_tok
-                            # Reset hot-reload mtime cache so file-based
-                            # reload doesn't overwrite with a stale value
-                            if hasattr(client, "_token_file_mtime"):
-                                import os as _os
-
-                                try:
-                                    client._token_file_mtime = _os.path.getmtime(env_path)
-                                except OSError:
-                                    pass
-                            if hasattr(client, "_last_token_check"):
-                                client._last_token_check = 0.0
-                            swapped.append(attr)
-                    # Also update app_state if stored separately
-                    app_state = context.bot_data.get("app_state", {})
-                    if isinstance(app_state, dict):
-                        ac = app_state.get("dhan_client")
-                        if ac is not None and hasattr(ac, "_access_token"):
-                            ac._access_token = _new_tok
-                            if hasattr(ac, "_token_file_mtime"):
-                                import os as _os
-
-                                try:
-                                    ac._token_file_mtime = _os.path.getmtime(env_path)
-                                except OSError:
-                                    pass
-                            if hasattr(ac, "_last_token_check"):
-                                ac._last_token_check = 0.0
-                            swapped.append("app_state.dhan_client")
-                    hot_swap_ok = len(swapped) > 0
-                    if hot_swap_ok:
-                        log.info(
-                            "Dhan token hot-swapped in-memory",
-                            slots=swapped,
-                            token_prefix=_new_tok[:12],
-                        )
-        except Exception as e:
-            log.warning("In-memory token hot-swap failed", error=str(e))
-
-        status_msg = f"✅ Dhan token refreshed!\n\n{summary}\n\n" + (
-            "🔄 Token applied live — no restart needed."
-            if hot_swap_ok
-            else "⚠️ Could not hot-swap in memory. Redeploy to apply."
-        )
-        await update.message.reply_text(status_msg)
-        log.info("Dhan token refreshed via /refreshtoken command", hot_swapped=hot_swap_ok)
-    except subprocess.TimeoutExpired:
-        await update.message.reply_text("❌ Token refresh timed out (60s).")
-    except Exception as e:
-        await update.message.reply_text(f"❌ Token refresh error: {e}")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

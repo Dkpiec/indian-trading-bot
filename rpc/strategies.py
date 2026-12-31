@@ -3,6 +3,9 @@
 The arm/disarm endpoints persist is_armed on the matching UserSubscription
 row so the execution engine's 1s tick loop (engine.py tick() →
 _load_armed_subs) picks up the strategy within one second.
+
+SECURITY (audit fix #2): every endpoint now requires a valid JWT via
+Depends(get_current_user) and filters by the authenticated user's id.
 """
 
 from __future__ import annotations
@@ -10,6 +13,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, HTTPException
 from pydantic import BaseModel
 from typing import Optional
+
+from core.security import get_current_user
 
 router = APIRouter()
 
@@ -25,11 +30,14 @@ class ParamOverride(BaseModel):
 
 
 @router.get("/")
-async def list_strategies(request: Request):
-    """List all strategy instances + armed subscriptions for the system user.
+async def list_strategies(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """List all strategy instances + armed subscriptions for the authenticated user.
 
-    Queries the DB for UserSubscription rows joined to StrategyCatalog so
-    the operator can see which strategies are armed and running.
+    Queries the DB for UserSubscription rows joined to StrategyCatalog,
+    filtered by the caller's user_id.
     """
     from layers.state.models import UserSubscription, StrategyCatalog
     from sqlalchemy import select
@@ -40,10 +48,12 @@ async def list_strategies(request: Request):
     try:
         async with session_factory() as session:
             result = await session.execute(
-                select(UserSubscription, StrategyCatalog).join(
+                select(UserSubscription, StrategyCatalog)
+                .join(
                     StrategyCatalog,
                     UserSubscription.catalog_id == StrategyCatalog.id,
                 )
+                .where(UserSubscription.user_id == user["user_id"])
             )
             rows = result.all()
             instances = [
@@ -62,11 +72,16 @@ async def list_strategies(request: Request):
 
 
 @router.post("/arm")
-async def arm_strategy(req: ArmRequest, request: Request):
+async def arm_strategy(
+    req: ArmRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """Arm a subscribed strategy for live execution.
 
     Sets UserSubscription.is_armed=True in the DB. The execution engine's
     1s tick loop polls this flag, so the strategy goes live within ~1s.
+    SECURITY: only the subscription owner may arm it.
     """
     from layers.state.models import UserSubscription
     from sqlalchemy import update
@@ -79,7 +94,10 @@ async def arm_strategy(req: ArmRequest, request: Request):
         async with session_factory() as session:
             result = await session.execute(
                 update(UserSubscription)
-                .where(UserSubscription.id == req.subscription_id)
+                .where(
+                    UserSubscription.id == req.subscription_id,
+                    UserSubscription.user_id == user["user_id"],
+                )
                 .values(is_armed=True)
             )
             await session.commit()
@@ -98,12 +116,17 @@ async def arm_strategy(req: ArmRequest, request: Request):
 
 
 @router.post("/disarm")
-async def disarm_strategy(subscription_id: str, request: Request):
+async def disarm_strategy(
+    subscription_id: str,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """Disarm a strategy (keep subscription, stop live execution).
 
     Sets UserSubscription.is_armed=False. Open positions are NOT closed —
     the engine stops evaluating entries for this strategy but existing
     positions continue to be managed by their exit rules until closed.
+    SECURITY: only the subscription owner may disarm it.
     """
     from layers.state.models import UserSubscription
     from sqlalchemy import update
@@ -116,7 +139,10 @@ async def disarm_strategy(subscription_id: str, request: Request):
         async with session_factory() as session:
             result = await session.execute(
                 update(UserSubscription)
-                .where(UserSubscription.id == subscription_id)
+                .where(
+                    UserSubscription.id == subscription_id,
+                    UserSubscription.user_id == user["user_id"],
+                )
                 .values(is_armed=False)
             )
             await session.commit()
@@ -131,11 +157,17 @@ async def disarm_strategy(subscription_id: str, request: Request):
 
 
 @router.put("/{instance_id}/params")
-async def update_params(instance_id: str, override: ParamOverride, request: Request):
+async def update_params(
+    instance_id: str,
+    override: ParamOverride,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
     """Override a single parameter on a running strategy instance.
 
     Merges the key/value into the subscription's custom_params JSONB so the
     execution engine picks up the new value on the next tick.
+    SECURITY: only the subscription owner may modify params.
     """
     from layers.state.models import UserSubscription
     from sqlalchemy import select
@@ -148,7 +180,11 @@ async def update_params(instance_id: str, override: ParamOverride, request: Requ
     try:
         async with session_factory() as session:
             result = await session.execute(
-                select(UserSubscription).where(UserSubscription.id == instance_id)
+                select(UserSubscription)
+                .where(
+                    UserSubscription.id == instance_id,
+                    UserSubscription.user_id == user["user_id"],
+                )
             )
             sub = result.scalar_one_or_none()
             if not sub:

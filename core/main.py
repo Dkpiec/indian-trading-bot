@@ -18,6 +18,46 @@ from core.security import MasterCredentialRouter, set_insecure_default_jwt_secre
 log = structlog.get_logger(__name__)
 
 
+def _install_log_buffer(app, maxlen: int = 2000) -> None:
+    """Install a bounded in-memory ring buffer of structlog records.
+
+    GET /api/v1/logs reads app.state.log_buffer. Coolify's logs API only
+    returns the container entrypoint tail (~113 lines) for this app, so
+    without this buffer an operator cannot see supervisor ticks, WS
+    reconnects or broker errors at all. Records are stored as one-line
+    strings, newest last, capped at ``maxlen``.
+    """
+    from collections import deque
+
+    buf: deque = deque(maxlen=maxlen)
+    app.state.log_buffer = buf
+
+    def _capture(logger, method_name, event_dict):
+        try:
+            parts = [f"[{method_name}] {event_dict.get('event', '')}"]
+            for key, value in event_dict.items():
+                if key == "event":
+                    continue
+                parts.append(f"{key}={value}")
+            buf.append(" ".join(parts))
+        except Exception:  # never let logging break trading
+            pass
+        return event_dict
+
+    try:
+        structlog.configure(
+            processors=[
+                _capture,
+                structlog.processors.add_log_level,
+                structlog.processors.TimeStamper(fmt="%H:%M:%S"),
+                structlog.dev.ConsoleRenderer(),
+            ]
+        )
+    except Exception as e:  # pragma: no cover - defensive
+        app.state.log_buffer = None
+        log.warning("log buffer install failed", error=str(e)[:200])
+
+
 def _run_alembic_upgrade(cfg) -> None:
     """Run alembic upgrade in a sync context (called from thread pool)."""
     from alembic import command
@@ -121,6 +161,93 @@ cred_router = None
 
 
 # ---------------------------------------------------------------------------
+# Strategy catalog seeding (audit fix #8: extracted from lifespan, uses
+# bound parameters instead of inline literals)
+# ---------------------------------------------------------------------------
+
+
+_STALE_CATALOG_IDS = (
+    "nifty-orb-v1", "banknifty-momentum-v1", "nifty-mean-revert-v1",
+    "dhan_v6e_nifty", "dhan_v6e_nifty_pe", "nifty_slhunt_reversal",
+    "orb_banknifty_fyers", "orb_banknifty_fyers_pe", "orb_sensex_dhan",
+    "orb_sensex_dhan_pe", "sensex_slhunt_ce", "sensex_slhunt_pe",
+)
+
+_SEED_ROWS = (
+    ("NIFTY101", "NIFTY ORB v6e", "NIFTY ORB v6e CE+PE legs", "dhan_v6e_nifty.py", "NIFTY", "NSE_FNO", "orb", '{"legs":["CE","PE"]}', "6e"),
+    ("NIFTY102", "NIFTY SL-Hunt v4.1b", "NIFTY SL-Hunt v4.1b CE leg", "nifty_slhunt_reversal.py", "NIFTY", "NSE_FNO", "slhunt", '{"legs":["CE"]}', "4.1b"),
+    ("BANKNIFTY101", "BankNifty ORB v2", "BankNifty ORB Invalidation v2 CE+PE monthly", "orb_banknifty_fyers.py", "BANKNIFTY", "NSE_FNO", "orb", '{"legs":["CE","PE"]}', "2"),
+    ("SENSEX101", "SENSEX ORB Invalidation", "SENSEX ORB Invalidation CE+PE legs", "orb_sensex_dhan.py", "SENSEX", "BSE_FNO", "orb", '{"legs":["CE","PE"]}', "5"),
+    ("SENSEX102", "SENSEX SL-Hunt V4.1g", "SENSEX SL-Hunt V4.1g CE legs", "sensex_slhunt_ce.py", "SENSEX", "BSE_FNO", "slhunt", '{"legs":["CE"]}', "4.1g"),
+)
+
+
+async def _seed_strategy_catalog(session_factory) -> None:
+    """Seed the strategy catalog if empty; fix stale SENSEX segments.
+
+    Audit fix #8: extracted from lifespan and fully parameterized — every
+    value is bound, so no string interpolation ever reaches the SQL layer.
+    """
+    from sqlalchemy import text
+
+    try:
+        async with session_factory() as session:
+            # Clear stale sample/old strategies that don't match live roster
+            await session.execute(
+                text("DELETE FROM strategy_catalog WHERE id = ANY(:ids)"),
+                {"ids": list(_STALE_CATALOG_IDS)},
+            )
+            await session.commit()
+
+            result = await session.execute(
+                text("SELECT COUNT(*) FROM strategy_catalog")
+            )
+            count = result.scalar() or 0
+            if count == 0:
+                insert_sql = text(
+                    "INSERT INTO strategy_catalog "
+                    "(id, display_name, description, plugin_file, underlying, "
+                    "segment, strategy_type, default_params, is_active, version, "
+                    "created_at, updated_at) VALUES "
+                    "(:id, :display_name, :description, :plugin_file, :underlying, "
+                    ":segment, :strategy_type, CAST(:default_params AS jsonb), "
+                    "true, :version, NOW(), NOW()) ON CONFLICT (id) DO NOTHING"
+                )
+                for row in _SEED_ROWS:
+                    await session.execute(
+                        insert_sql,
+                        {
+                            "id": row[0],
+                            "display_name": row[1],
+                            "description": row[2],
+                            "plugin_file": row[3],
+                            "underlying": row[4],
+                            "segment": row[5],
+                            "strategy_type": row[6],
+                            "default_params": row[7],
+                            "version": row[8],
+                        },
+                    )
+                log.info(
+                    "Seeded %d merged strategies (CE+PE legs)", len(_SEED_ROWS)
+                )
+            else:
+                log.info("Strategy catalog already has %d entries, skipping seed", count)
+
+            # Fix the SENSEX segment in-place on every startup (parameterized).
+            await session.execute(
+                text(
+                    "UPDATE strategy_catalog SET segment = :seg_new "
+                    "WHERE underlying = :underlying AND segment = :seg_old"
+                ),
+                {"seg_new": "BSE_FNO", "underlying": "SENSEX", "seg_old": "NSE_FNO"},
+            )
+            await session.commit()
+    except Exception as e:
+        log.warning("Strategy catalog seed skipped", error=str(e))
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
@@ -128,12 +255,17 @@ cred_router = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup/shutdown hooks."""
+    _install_log_buffer(app)
     log.info("Indian Trading Bot starting", version="4.0.0")
 
     # Refuse to serve admin APIs with the default JWT secret: anyone who
     # knows "change-me-in-production" (it ships in the repo) can forge
     # master tokens. The bot still runs its execution loop; auth-protected
     # endpoints 401/403 until JWT_SECRET is set via env.
+    # audit fix #5: fail-fast production checks (encryption key, credential file perms)
+    from core.security import check_production_security
+    check_production_security()
+
     if settings.jwt_secret == "change-me-in-production":
         log.warning(
             "JWT_SECRET is the insecure default — master admin endpoints are "
@@ -202,58 +334,11 @@ async def lifespan(app: FastAPI):
 
     # ------------------------------------------------------------------
     # Seed strategy catalog if empty (only when DB is available)
+    # audit fix #8: seed data moved out of lifespan into a dedicated
+    # function; SQL uses bound parameters instead of inline literals.
     # ------------------------------------------------------------------
     if _db_available:
-        try:
-            from sqlalchemy import text as _text
-
-            async with async_session_factory() as session:
-                # Clear any stale sample/old strategies that don't match live roster
-                await session.execute(
-                    _text("""
-                    DELETE FROM strategy_catalog WHERE id IN (
-                        'nifty-orb-v1', 'banknifty-momentum-v1', 'nifty-mean-revert-v1',
-                        'dhan_v6e_nifty', 'dhan_v6e_nifty_pe', 'nifty_slhunt_reversal',
-                        'orb_banknifty_fyers', 'orb_banknifty_fyers_pe', 'orb_sensex_dhan',
-                        'orb_sensex_dhan_pe', 'sensex_slhunt_ce', 'sensex_slhunt_pe'
-                    )
-                """)
-                )
-                await session.commit()
-
-                result = await session.execute(_text("SELECT COUNT(*) FROM strategy_catalog"))
-                count = result.scalar() or 0
-                if count == 0:
-                    await session.execute(
-                        _text("""
-                        INSERT INTO strategy_catalog (id, display_name, description, plugin_file, underlying, segment, strategy_type, default_params, is_active, version, created_at, updated_at)
-                        VALUES
-                        ('NIFTY101', 'NIFTY ORB v6e', 'NIFTY ORB v6e CE+PE legs', 'dhan_v6e_nifty.py', 'NIFTY', 'NSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '6e', NOW(), NOW()),
-                        ('NIFTY102', 'NIFTY SL-Hunt v4.1b', 'NIFTY SL-Hunt v4.1b CE leg', 'nifty_slhunt_reversal.py', 'NIFTY', 'NSE_FNO', 'slhunt', '{"legs":["CE"]}', true, '4.1b', NOW(), NOW()),
-                        ('BANKNIFTY101', 'BankNifty ORB v2', 'BankNifty ORB Invalidation v2 CE+PE monthly', 'orb_banknifty_fyers.py', 'BANKNIFTY', 'NSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '2', NOW(), NOW()),
-                        ('SENSEX101', 'SENSEX ORB Invalidation', 'SENSEX ORB Invalidation CE+PE legs', 'orb_sensex_dhan.py', 'SENSEX', 'BSE_FNO', 'orb', '{"legs":["CE","PE"]}', true, '5', NOW(), NOW()),
-                        ('SENSEX102', 'SENSEX SL-Hunt V4.1g', 'SENSEX SL-Hunt V4.1g CE legs', 'sensex_slhunt_ce.py', 'SENSEX', 'BSE_FNO', 'slhunt', '{"legs":["CE"]}', true, '4.1g', NOW(), NOW())
-                        ON CONFLICT (id) DO NOTHING
-                    """)
-                    )
-                    log.info(
-                        "Seeded 5 merged strategies (CE+PE legs) from Hermes multi-broker engine"
-                    )
-                else:
-                    log.info(f"Strategy catalog already has {count} entries, skipping seed")
-                # Fix the SENSEX segment in-place on every startup: the
-                # original seed used NSE_FNO, but SENSEX options live on
-                # BSE_FNO (Dhan) / BSE_FO (Upstox). This UPDATE fixes
-                # existing DB rows that were seeded with the wrong segment.
-                await session.execute(
-                    _text(
-                        "UPDATE strategy_catalog SET segment = 'BSE_FNO' "
-                        "WHERE underlying = 'SENSEX' AND segment = 'NSE_FNO'"
-                    )
-                )
-                await session.commit()
-        except Exception as e:
-            log.warning("Strategy catalog seed skipped", error=str(e))
+        await _seed_strategy_catalog(async_session_factory)
     else:
         log.info("Database unavailable — skipping strategy catalog seed (degraded mode)")
 
@@ -309,13 +394,26 @@ async def lifespan(app: FastAPI):
     dhan_client_id = _disk_credential("DHAN_CLIENT_ID", settings.dhan_client_id)
 
     if dhan_token and dhan_client_id:
-        dhan_client = DhanClient(client_id=dhan_client_id, access_token=dhan_token)
-        log.info(
-            "Dhan REST client initialized",
-            source="settings"
-            if (settings.dhan_access_token and settings.dhan_client_id)
-            else "disk/env",
-        )
+        # audit fix: DhanClient init must never silently die — a swallowed
+        # exception here left BotManager._app_state_dhan_client None for the
+        # whole process lifetime, breaking /balance, /profit and /trades
+        # with no error in the logs. Log the failure and keep dhan_client None
+        # (degraded mode) so operators can see exactly why.
+        try:
+            dhan_client = DhanClient(client_id=dhan_client_id, access_token=dhan_token)
+            log.info(
+                "Dhan REST client initialized",
+                source="settings"
+                if (settings.dhan_access_token and settings.dhan_client_id)
+                else "disk/env",
+            )
+        except Exception as e:
+            dhan_client = None
+            log.error(
+                "DhanClient initialization FAILED — bot broker commands (/balance, /profit, /trades) will be unavailable",
+                error=str(e),
+                error_type=type(e).__name__,
+            )
     else:
         log.warning(
             "DHAN credentials incomplete — Dhan REST disabled",
@@ -325,6 +423,18 @@ async def lifespan(app: FastAPI):
 
     app.state.upstox_client = upstox_client
     app.state.dhan_client = dhan_client
+    # In-container Dhan token self-mint: a daemon thread validates the env
+    # token every 10 minutes and, when it is dead, mints a fresh 24h token
+    # via TOTP+PIN (DHAN_PIN + DHAN_RENEW_TOKEN env) and swaps it live into
+    # os.environ + the DhanClient. This is the durable fix for the stale
+    # env-token DH-901 problem: the container cannot see host token files,
+    # so it must be able to renew its own token.
+    try:
+        from layers.brokers.token_self_mint import start_background_renewal
+        start_background_renewal(app.state, interval_s=600)
+        log.info("Dhan token self-mint background loop started (interval 600s)")
+    except Exception as e:
+        log.error("token self-mint loop failed to start", error=str(e))
     app.state.async_session_factory = async_session_factory
     app.state.db_available = _db_available
     # Expose the DB engine on app.state so /health can read live values
@@ -417,17 +527,22 @@ async def lifespan(app: FastAPI):
     # ------------------------------------------------------------------
     from layers.strategies.engine import ExecutionEngine
 
-    engine = ExecutionEngine(
+    # audit fix #4: rename the execution engine so it no longer shadows the
+    # module-level SQLAlchemy `engine`. The old code assigned ExecutionEngine
+    # to `engine`, so the shutdown call `engine.dispose()` hit the
+    # ExecutionEngine (no such method) instead of closing the SQLAlchemy
+    # async engine's connection pool.
+    execution_engine = ExecutionEngine(
         session_factory=async_session_factory,
         dhan_client=dhan_client,
         upstox_ws=upstox_ws,
         balance_floor_pct=settings.balance_floor_pct,
     )
-    app.state.execution_engine = engine
-    await engine.start()
+    app.state.execution_engine = execution_engine
+    await execution_engine.start()
 
-    app.state.supervisor_task = asyncio.create_task(_supervisor_loop(engine))
-    log.info("Strategy supervisor started", engine_source=engine._feed.source)
+    app.state.supervisor_task = asyncio.create_task(_supervisor_loop(execution_engine))
+    log.info("Strategy supervisor started", engine_source=execution_engine._feed.source)
 
     yield
 
@@ -467,6 +582,8 @@ async def lifespan(app: FastAPI):
 
     if _redis_pool and _redis_pool is not False:
         await _redis_pool.close()
+    # Dispose the SQLAlchemy engine (module-level `engine`, no longer
+    # shadowed) so all pooled DB connections close cleanly on shutdown.
     if engine:
         await engine.dispose()
     log.info("Indian Trading Bot stopped")
@@ -485,12 +602,24 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # CORS: never combine allow_credentials=True with allow_origins=["*"].
+    # Browsers reject it per spec, and it leaks credentials to any origin.
+    # Use an explicit allowlist; fall back to a safe default for local dev.
+    import os as _cors_os
+
+    _raw_origins = _cors_os.environ.get("CORS_ALLOWED_ORIGINS", "")
+    _trusted_origins = [
+        o.strip()
+        for o in _raw_origins.split(",")
+        if o.strip()
+    ] or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_trusted_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
     )
 
     # Health endpoint
@@ -578,7 +707,78 @@ def create_app() -> FastAPI:
                     status["active_strategies"] = result.scalar() or 0
             except Exception:
                 pass
+        # audit fix #9: broker error counters from the execution engine so
+        # operators can see failure rates without grepping logs.
+        exec_eng = getattr(app.state, "execution_engine", None)
+        if exec_eng and hasattr(exec_eng, "broker_errors"):
+            status["broker_errors"] = dict(exec_eng.broker_errors)
+        # audit fix #5: reflect degraded mode when session_factory was None
+        # at engine start (DB unavailable at boot). The engine still runs
+        # (market data, WS feed) but cannot evaluate or place orders.
+        if exec_eng and getattr(exec_eng, "_degraded", False):
+            status["engine_mode"] = "degraded"
+            status["database"] = "unavailable"
         return status
+
+    # Diagnostic: Upstox WS feed state (read-only). Shows both the adapter
+    # flags and the MarketDataFeed reconnect flags so an operator can tell a
+    # healthy socket from one parked in the Case-0 dead state.
+    @app.get("/api/v1/debug/upstox-ws-state")
+    async def upstox_ws_state(request: Request):
+        ws = getattr(request.app.state, "upstox_ws", None)
+        eng = getattr(request.app.state, "execution_engine", None)
+        feed = getattr(eng, "_feed", None) if eng else None
+        last_tick = getattr(ws, "_last_tick_ts", 0.0) if ws else 0.0
+        return {
+            "adapter_running": bool(getattr(ws, "_running", False)) if ws else None,
+            "adapter_connected": bool(ws.connected) if ws else None,
+            "adapter_healthy": bool(ws.healthy()) if ws and hasattr(ws, "healthy") else None,
+            "adapter_in_cooldown": bool(ws.in_cooldown()) if ws and hasattr(ws, "in_cooldown") else None,
+            "last_tick_age_s": round(time.time() - last_tick, 1) if last_tick else None,
+            "feed_ws_running": bool(getattr(feed, "_ws_running", False)) if feed else None,
+            "feed_subscribed": sorted(getattr(feed, "_ws_subscribed", []) or []) if feed else [],
+        }
+
+    # Diagnostic: which Dhan token sources are visible inside the container.
+    # Reports token PREFIXES and file mtimes only — never full tokens.
+    @app.get("/api/v1/debug/dhan-token-sources")
+    async def dhan_token_sources():
+        import os as _os, base64 as _b64, json as _json
+        def _prefix_exp(tok):
+            if not tok or "." not in tok:
+                return {"prefix": tok[:12] if tok else None, "exp": 0}
+            try:
+                p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
+                claims = _json.loads(_b64.urlsafe_b64decode(p))
+                return {"prefix": tok[:12], "exp": claims.get("exp", 0)}
+            except Exception:
+                return {"prefix": tok[:12], "exp": 0}
+        sources = {}
+        env_tok = _os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
+        if env_tok:
+            sources["env"] = _prefix_exp(env_tok)
+        # Which DHAN-prefixed env vars are set in-container (names only).
+        sources["dhan_env_keys_present"] = sorted(
+            k for k in _os.environ if "DHAN" in k.upper()
+        )
+        for pth in ("/app/coolify.env", "/opt/data/trading-engine/coolify.env", "/opt/data/secrets/coolify.env"):
+            ex = _os.path.exists(pth)
+            info = {"exists": ex}
+            if ex:
+                info["mtime"] = _os.path.getmtime(pth)
+                try:
+                    with open(pth) as fh:
+                        for line in fh:
+                            line = line.strip()
+                            if line.startswith("DHAN_ACCESS_TOKEN="):
+                                t = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                info.update(_prefix_exp(t))
+                except Exception:
+                    pass
+            sources[pth] = info
+        cli = getattr(app.state, "dhan_client", None)
+        held = getattr(cli, "_access_token", "") if cli else ""
+        return {"sources": sources, "client_held": _prefix_exp(held) if held else None}
 
     # Balance endpoint (was missing)
     @app.get("/api/v1/balance")

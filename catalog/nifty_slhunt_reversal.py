@@ -221,9 +221,13 @@ class StrategyPlugin:
         rej = float(cfg.get("rej") or 0.20)
 
         # CE leg: sweep of or_high (low dipped below, close back above).
+        # audit fix #4: apply the rejection-depth filter (rec >= rej * wick)
+        # documented in DEFAULT_CONFIG — matches the SENSEX plugin and the
+        # backtested v4.1b entry filter.
         if opt_type == "CE" and c > or_high and l < or_high:
             sweep_wick = or_high - l
-            if sweep_wick >= wick and c >= om:
+            rec = c - l
+            if sweep_wick >= wick and rec >= rej * sweep_wick and c >= om:
                 return {
                     "action": "ENTRY",
                     "side": "BUY",
@@ -236,7 +240,8 @@ class StrategyPlugin:
         # PE leg: sweep of or_low (high poked above, close back below).
         if opt_type == "PE" and c < or_low and h > or_low:
             sweep_wick = h - or_low
-            if sweep_wick >= wick and c <= om:
+            rec = h - c
+            if sweep_wick >= wick and rec >= rej * sweep_wick and c <= om:
                 return {
                     "action": "ENTRY",
                     "side": "BUY",
@@ -256,7 +261,12 @@ class StrategyPlugin:
 
         net_qty = float(state.get("net_qty") or 0.0)
         entry_price = float(state.get("entry_price") or 0.0)
-        opt_ltp = float(state.get("opt_ltp") or 0.0)
+        # The engine's _process_subscription feeds the live option LTP into
+        # the ltp argument (the subscribed instrument IS the option leg, or
+        # the index when the contract is not yet resolved). Expose it as
+        # opt_ltp in state so the exit logic runs — the old code read a
+        # state key the engine never populated, killing all exits.
+        opt_ltp = float(state.get("opt_ltp") or ltp or 0.0)
 
         if net_qty != 0:
             # Holding a position: exits only, driven by the option LTP.

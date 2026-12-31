@@ -7,6 +7,8 @@ from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy import select
 
+from core.security import get_current_user
+
 router = APIRouter()
 
 
@@ -73,11 +75,20 @@ async def list_catalog(request: Request):
 
 
 @router.post("/subscribe")
-async def subscribe(req: SubscribeRequest, request: Request):
+async def subscribe(
+    req: SubscribeRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),  # audit fix #4
+):
     """Subscribe to a catalog strategy (creates user_subscription)."""
     from layers.state.models import StrategyCatalog, UserSubscription, User
-    import uuid as _uuid
     import hashlib
+    import uuid as _uuid
+
+    try:
+        user_uuid = _uuid.UUID(str(user["user_id"]))
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=401, detail="Invalid user identity") from None
 
     session_factory = getattr(request.app.state, "async_session_factory", None)
     if not session_factory:
@@ -111,19 +122,19 @@ async def subscribe(req: SubscribeRequest, request: Request):
                 status_code=404, detail=f"Strategy {req.catalog_id} not found or inactive"
             )
 
-        # Get or create system user
-        user_uuid = _uuid.uuid5(_uuid.NAMESPACE_URL, "trading-bot:user:system")
+        # audit fix #4: use the authenticated user's identity instead of the
+        # hardcoded system user. Create the user row if it doesn't exist yet.
         user_result = await session.execute(select(User).where(User.id == user_uuid))
-        user = user_result.scalar_one_or_none()
+        user_row = user_result.scalar_one_or_none()
 
-        if not user:
-            user = User(
+        if not user_row:
+            user_row = User(
                 id=user_uuid,
-                email="system@trading-bot.local",
+                email=f"{user_uuid}@trading-bot.local",
                 password_hash=hashlib.sha256(b"system").hexdigest(),
                 is_active=True,
             )
-            session.add(user)
+            session.add(user_row)
 
         # Check if already subscribed
         sub_result = await session.execute(
@@ -153,7 +164,11 @@ async def subscribe(req: SubscribeRequest, request: Request):
 
 
 @router.delete("/unsubscribe/{catalog_id}")
-async def unsubscribe(catalog_id: str, request: Request):
+async def unsubscribe(
+    catalog_id: str,
+    request: Request,
+    user: dict = Depends(get_current_user),  # audit fix #4
+):
     """Remove subscription and stop associated instance."""
     from layers.state.models import UserSubscription
     import uuid as _uuid
@@ -162,7 +177,10 @@ async def unsubscribe(catalog_id: str, request: Request):
     if not session_factory:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    user_uuid = _uuid.uuid5(_uuid.NAMESPACE_URL, "trading-bot:user:system")
+    # audit fix #4: scope the lookup to the authenticated user's UUID instead
+    # of the hardcoded system user, so callers can only delete their own
+    # subscriptions.
+    user_uuid = _uuid.UUID(str(user["user_id"]))
 
     async with session_factory() as session:
         sub_result = await session.execute(
