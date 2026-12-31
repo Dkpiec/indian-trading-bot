@@ -782,28 +782,35 @@ class ExecutionEngine:
 
         uid = sub.user_id
 
+        # Merge catalog default_params with subscription custom_params
+        # so that OR levels, strike, expiry, etc. from custom_params are used
+        # by all helper methods (_get_instrument_key, _get_security_id, etc.)
+        merged_params = dict(cat.default_params or {})
+        if getattr(sub, "custom_params", None):
+            merged_params.update(sub.custom_params)
+
         # Re-subscribe this key to the WS feed if it's new (armed after
         # engine start). feed.start() is idempotent: it only subscribes
         # keys not already in _ws_subscribed.
-        key = self._get_instrument_key(cat)
+        key = self._get_instrument_key(cat, merged_params)
         if key not in getattr(self._feed, "_ws_subscribed", set()):
             await self._feed.start([key])
 
         # Load or create the strategy instance
         instance_id = f"{uid.hex[:8]}_{cat.id}"
-        plugin = self._get_plugin(instance_id, cat)
+        plugin = self._get_plugin(instance_id, cat, custom_params=merged_params)
         if not plugin:
             log.warning("Failed to load plugin", catalog_id=cat.id)
             return
 
         # Build state for evaluate_tick
-        state = await self._build_state(instance_id, uid, cat)
+        state = await self._build_state(instance_id, uid, cat, merged_params)
 
         # Get LTP
-        symbol = self._get_symbol(cat)
-        security_id = self._get_security_id(cat)
+        symbol = self._get_symbol(cat, merged_params)
+        security_id = await self._get_security_id(cat, merged_params)
         underlying = (cat.underlying or "NIFTY").upper()
-        instrument_key = self._get_instrument_key(cat)
+        instrument_key = self._get_instrument_key(cat, merged_params)
         ltp = await self._feed.get_ltp(instrument_key, security_id=security_id, symbol=underlying)
         if ltp is None:
             return
@@ -832,8 +839,10 @@ class ExecutionEngine:
     # State building
     # ------------------------------------------------------------------
 
-    async def _build_state(self, instance_id: str, uid, cat) -> Dict[str, Any]:
+    async def _build_state(self, instance_id: str, uid, cat, params: Optional[dict] = None) -> Dict[str, Any]:
         """Build the state dict passed to evaluate_tick()."""
+        if params is None:
+            params = cat.default_params or {}
         from layers.state.models import StrategyInstance, TradeOrderLedger
         from sqlalchemy import select
 
@@ -901,11 +910,10 @@ class ExecutionEngine:
         state["auto_enter"] = True
         state["regime_filter_failed"] = False
 
-        # OR range parameters (from catalog default_params)
-        if cat.default_params:
-            state["or_high"] = cat.default_params.get("or_high", 0)
-            state["or_low"] = cat.default_params.get("or_low", 0)
-            state["or_mid"] = cat.default_params.get("or_mid", 0)
+        # OR range parameters (from merged params: default_params + custom_params)
+        state["or_high"] = params.get("or_high", 0)
+        state["or_low"] = params.get("or_low", 0)
+        state["or_mid"] = params.get("or_mid", 0)
 
         return state
 
@@ -1364,15 +1372,17 @@ class ExecutionEngine:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _get_symbol(self, cat) -> str:
+    def _get_symbol(self, cat, params: Optional[dict] = None) -> str:
         """Derive a Dhan symbol string from the catalog entry."""
+        if params is None:
+            params = cat.default_params or {}
         underlying = cat.underlying or "NIFTY"
         version = cat.version or ""
-        legs = (cat.default_params or {}).get("legs", ["CE"])
+        legs = params.get("legs", ["CE"])
         leg_str = "_".join(legs)
         return f"{underlying}_{version}_{leg_str}"
 
-    def _get_security_id(self, cat) -> str:
+    async def _get_security_id(self, cat, params: Optional[dict] = None) -> str:
         """Get the Dhan security_id for the option contract.
 
         The arm process should resolve and store security_id in
@@ -1382,7 +1392,8 @@ class ExecutionEngine:
         An empty security_id makes Dhan reject every order, which was
         the silent cause of "no trade ever fills".
         """
-        params = cat.default_params or {}
+        if params is None:
+            params = cat.default_params or {}
         sid = str(params.get("security_id", "") or "")
         if sid:
             return sid
@@ -1480,7 +1491,7 @@ class ExecutionEngine:
             return "BSE_FNO"
         return "NSE_FNO"
 
-    def _get_instrument_key(self, cat) -> str:
+    def _get_instrument_key(self, cat, params: Optional[dict] = None) -> str:
         """Best-effort Upstox instrument key.
 
         The Upstox WS V3 and REST quotes endpoints both use "SEGMENT|numeric_id"
@@ -1488,12 +1499,13 @@ class ExecutionEngine:
         row's default_params, NOT in the static strategy metadata — so we
         must read cat.default_params for strike/expiry/legs.
         """
+        if params is None:
+            params = cat.default_params or {}
         underlying = cat.underlying or "NIFTY"
         segment = cat.segment
         if not segment:
             segment = "BSE_FO" if underlying.upper().startswith("SENSEX") else "NSE_FO"
         segment = segment.replace("_FNO", "_FO")
-        params = cat.default_params or {}
         # strike may be at top level or inside a nested legs[0] structure.
         strike = params.get("strike", 0)
         if not strike and params.get("legs"):
