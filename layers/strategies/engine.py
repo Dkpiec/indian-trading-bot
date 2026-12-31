@@ -34,7 +34,49 @@ log = structlog.get_logger(__name__)
 # Dhan securityId resolution via the public scrip master (free instrument
 # metadata — NOT market data). Market data stays Upstox WS only per the
 # account rule ("for data, always use upstox ws").
-from layers.brokers.dhan_scrip_master import security_id as _dhan_security_id
+from layers.brokers.dhan_scrip_master import (
+    lot_size_for as _dhan_lot_size,
+    security_id as _dhan_security_id,
+)
+
+# Verified Dhan OPTIDX lot-size fallbacks (used ONLY if scrip master CSV is
+# unavailable during a transient download failure). Primary source is always
+# dhan_scrip_master.lot_size_for().
+_FALLBACK_LOT_SIZES: Dict[str, int] = {
+    "NIFTY": 65,
+    "BANKNIFTY": 30,
+    "SENSEX": 25,
+}
+_LIMIT_BUFFER_PCT = 0.005  # 0.5% marketable-limit slippage cap
+_LIMIT_TICK = 0.05
+_ENTRY_RETRY_COOLDOWN_S = 60.0
+
+
+def _calc_limit_price(
+    ltp: float,
+    side: str,
+    buffer_pct: float = _LIMIT_BUFFER_PCT,
+    tick: float = _LIMIT_TICK,
+) -> float:
+    """Compute a tick-rounded marketable LIMIT price from live option LTP.
+
+    BUY:  ltp * (1 + buffer_pct) — caps upward fill slippage at +0.5%.
+    SELL: ltp * (1 - buffer_pct) — floors downward fill slippage at -0.5%
+          so exits fill promptly without unbounded slippage.
+    Returns 0.0 when ltp <= 0 (caller must skip rather than send MARKET).
+    """
+    try:
+        px = float(ltp)
+    except (TypeError, ValueError):
+        return 0.0
+    if px <= 0:
+        return 0.0
+    if side.upper() == "BUY":
+        raw = px * (1.0 + buffer_pct)
+    else:
+        raw = px * (1.0 - buffer_pct)
+    rounded = round(round(raw / tick) * tick, 2)
+    return max(rounded, tick)
 
 
 # Rate-limited logging: max 1 log per key per 30s (prevents per-tick spam)
@@ -702,6 +744,9 @@ class ExecutionEngine:
         self._cat_keys: Dict[str, str] = {}
         # audit fix #9: broker error counters surfaced via /api/v1/status
         self.broker_errors = {"entry_failed": 0, "exit_failed": 0, "balance_failed": 0, "rejected": 0}
+        # Per-subscription cooldown after a rejected/unaffordable entry so a
+        # failing signal does not hammer Dhan every 1s tick.
+        self._entry_cooldown_until: Dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1133,6 +1178,11 @@ class ExecutionEngine:
         from layers.state.models import StrategyInstance, TradeOrderLedger
         from sqlalchemy import select
 
+        # Avoid hammering Dhan every 1s tick after a rejection / margin block.
+        if time.time() < self._entry_cooldown_until.get(instance_id, 0.0):
+            return
+
+        free_balance: Optional[float] = None
         # Balance gate: keep >= floor_pct of TOTAL EQUITY (free + used) as a
         # margin buffer. The buffer protects against margin-call death
         # spirals, so it is a fraction of total_equity, not of free_balance
@@ -1191,8 +1241,48 @@ class ExecutionEngine:
                 hint="arm the strategy with security_id + strike + expiry",
             )
             return
-        side = signal.get("side", "BUY")
-        qty = int(signal.get("qty", 1))
+        side = str(signal.get("side", "BUY") or "BUY").upper()
+        underlying = (cat.underlying or "NIFTY").upper()
+        raw_qty = int(float(signal.get("qty", 1) or 1))
+        qty, lot_size = await self._resolve_entry_qty(raw_qty, security_id, underlying)
+        if qty <= 0:
+            log.warning(
+                "Entry skipped: invalid lot-adjusted quantity",
+                catalog_id=cat.id,
+                raw_qty=raw_qty,
+                lot_size=lot_size,
+            )
+            self._entry_cooldown_until[instance_id] = time.time() + _ENTRY_RETRY_COOLDOWN_S
+            return
+
+        limit_price = _calc_limit_price(ltp, side)
+        if limit_price <= 0:
+            log.warning(
+                "Entry deferred: cannot compute LIMIT price (invalid LTP)",
+                catalog_id=cat.id,
+                symbol=symbol,
+                ltp=ltp,
+            )
+            return
+
+        # Affordability guard for option BUY entries: skip cleanly instead of
+        # spamming broker rejections when 1 lot exceeds available free balance.
+        if side == "BUY" and free_balance is not None and free_balance > 0:
+            est_cost = limit_price * qty
+            if est_cost > free_balance:
+                self.broker_errors["balance_failed"] += 1
+                self._entry_cooldown_until[instance_id] = time.time() + _ENTRY_RETRY_COOLDOWN_S
+                log.warning(
+                    "Entry blocked: estimated cost exceeds free balance",
+                    catalog_id=cat.id,
+                    symbol=symbol,
+                    qty=qty,
+                    lot_size=lot_size,
+                    limit_price=limit_price,
+                    est_cost=round(est_cost, 2),
+                    free_balance=round(free_balance, 2),
+                )
+                return
 
         if not self._dhan:
             log.warning("No Dhan client, cannot place order")
@@ -1205,25 +1295,32 @@ class ExecutionEngine:
                 security_id=security_id,
                 side=side,
                 quantity=qty,
-                order_type="MARKET",
+                order_type="LIMIT",
+                price=limit_price,
                 product_type="INTRADAY",
                 exchange_segment=segment,
             )
             broker_order_id = order_result.get("broker_order_id", "")
             if order_result.get("status") == "REJECTED":
                 self.broker_errors["rejected"] += 1
+                self._entry_cooldown_until[instance_id] = time.time() + _ENTRY_RETRY_COOLDOWN_S
                 log.warning(
                     "Entry order rejected",
                     symbol=symbol,
                     segment=segment,
+                    qty=qty,
+                    lot_size=lot_size,
+                    limit_price=limit_price,
                     message=order_result.get("message"),
                 )
                 return
             log.info(
-                "Entry order placed",
+                "Entry LIMIT order placed",
                 symbol=symbol,
                 side=side,
                 qty=qty,
+                lot_size=lot_size,
+                limit_price=limit_price,
                 order_id=broker_order_id,
                 catalog_id=cat.id,
             )
@@ -1292,7 +1389,7 @@ class ExecutionEngine:
                 side=side,
                 quantity=fill_qty,
                 price=fill_price,
-                order_type="MARKET",
+                order_type="LIMIT",
                 status="PENDING" if fill["status"] == "OPEN" else "FILLED",
                 filled_quantity=fill_qty,
                 average_price=fill_price,
@@ -1360,6 +1457,16 @@ class ExecutionEngine:
             log.warning("No Dhan client, cannot place exit order")
             return
 
+        limit_price = _calc_limit_price(ltp, side)
+        if limit_price <= 0:
+            log.warning(
+                "Exit deferred: cannot compute LIMIT price (invalid LTP)",
+                instance_id=instance_id,
+                catalog_id=cat.id,
+                ltp=ltp,
+            )
+            return
+
         try:
             segment = self._get_segment(cat)
             order_result = await self._dhan.place_order(
@@ -1367,7 +1474,8 @@ class ExecutionEngine:
                 security_id=security_id,
                 side=side,
                 quantity=qty,
-                order_type="MARKET",
+                order_type="LIMIT",
+                price=limit_price,
                 product_type="INTRADAY",
                 exchange_segment=segment,
             )
@@ -1378,14 +1486,17 @@ class ExecutionEngine:
                     "Exit order rejected",
                     symbol=symbol,
                     segment=segment,
+                    qty=qty,
+                    limit_price=limit_price,
                     message=order_result.get("message"),
                 )
                 return
             log.info(
-                "Exit order placed",
+                "Exit LIMIT order placed",
                 symbol=symbol,
                 side=side,
                 qty=qty,
+                limit_price=limit_price,
                 order_id=broker_order_id,
                 catalog_id=cat.id,
             )
@@ -1460,7 +1571,7 @@ class ExecutionEngine:
                         side=side,
                         quantity=fill_qty,
                         price=fill_price,
-                        order_type="MARKET",
+                        order_type="LIMIT",
                         status="PENDING" if fill["status"] == "OPEN" else "FILLED",
                         filled_quantity=fill_qty,
                         average_price=fill_price,
@@ -1672,6 +1783,32 @@ class ExecutionEngine:
         legs = params.get("legs", ["CE"])
         leg_str = "_".join(legs)
         return f"{underlying}_{version}_{leg_str}"
+
+    async def _resolve_entry_qty(
+        self, raw_qty: int, security_id: str, underlying: str
+    ) -> tuple[int, int]:
+        """Convert strategy qty into a Dhan-valid lot-multiple quantity.
+
+        - Looks up exact contract lot size via dhan_scrip_master.lot_size_for().
+        - Falls back to verified OPTIDX lot sizes only if scrip master fails.
+        - If raw_qty < lot_size, treats raw_qty as lot count (e.g. qty=1 -> 1 lot).
+        - If raw_qty >= lot_size, floors down to a whole multiple of lot_size
+          so risk is never rounded up.
+        """
+        if raw_qty <= 0:
+            return 0, 0
+        lot = 0
+        try:
+            lot = int(await asyncio.to_thread(_dhan_lot_size, security_id, underlying) or 0)
+        except Exception as e:  # noqa: BLE001
+            log.warning("lot_size lookup failed", security_id=security_id, error=str(e))
+        if lot <= 0:
+            lot = _FALLBACK_LOT_SIZES.get((underlying or "").upper(), 0)
+        if lot <= 0:
+            return 0, 0
+        if raw_qty < lot:
+            return raw_qty * lot, lot
+        return (raw_qty // lot) * lot, lot
 
     async def _get_security_id(self, cat, params: Optional[dict] = None) -> str:
         """Get the Dhan security_id for the option contract.

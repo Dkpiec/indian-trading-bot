@@ -33,6 +33,8 @@ CACHE_MAX_AGE_H = 12
 Index = Dict[Tuple[str, str, float, str], Tuple[str, str, int]]
 
 _index: Optional[Index] = None
+_lot_by_sid: Optional[Dict[str, int]] = None
+_lot_by_underlying: Optional[Dict[str, int]] = None
 _expiries: Optional[Dict[Tuple[str, str], List[str]]] = None
 _loaded_at: float = 0.0
 
@@ -67,7 +69,7 @@ def _parse_date(value: str) -> str:
 
 
 def _ensure_loaded(force: bool = False) -> bool:
-    global _index, _expiries, _loaded_at
+    global _index, _lot_by_sid, _lot_by_underlying, _expiries, _loaded_at
     now = time.time()
     if not force and _index and (now - _loaded_at) < 3600:
         return True
@@ -76,6 +78,8 @@ def _ensure_loaded(force: bool = False) -> bool:
     except Exception:
         return _index is not None
     idx: Index = {}
+    lot_by_sid: Dict[str, int] = {}
+    lot_by_underlying: Dict[str, int] = {}
     expiries: Dict[Tuple[str, str], List[str]] = {}
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
@@ -101,10 +105,15 @@ def _ensure_loaded(force: bool = False) -> bool:
                 if not sec_id or strike <= 0:
                     continue
                 idx[(underlying, expiry, strike, opt_type)] = (sec_id, symbol, lot)
+                if lot > 0:
+                    lot_by_sid[sec_id] = lot
+                    lot_by_underlying.setdefault(underlying, lot)
                 expiries.setdefault((underlying, opt_type), set()).add(expiry)
     except OSError:
         return _index is not None
     _index = idx
+    _lot_by_sid = lot_by_sid
+    _lot_by_underlying = lot_by_underlying
     _expiries = {k: sorted(v) for k, v in expiries.items()}
     _loaded_at = now
     return True
@@ -169,3 +178,18 @@ def security_id(
         if hit:
             return str(hit["security_id"])
     return None
+
+
+def lot_size_for(security_id: str, underlying: str = "") -> int:
+    """Return contract lot size from Dhan scrip master (0 if unknown)."""
+    if not _ensure_loaded():
+        return 0
+    if security_id and _lot_by_sid:
+        hit = _lot_by_sid.get(str(security_id).strip())
+        if hit and hit > 0:
+            return int(hit)
+    if underlying and _lot_by_underlying:
+        hit = _lot_by_underlying.get(underlying.upper())
+        if hit and hit > 0:
+            return int(hit)
+    return 0
