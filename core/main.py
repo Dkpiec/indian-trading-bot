@@ -424,15 +424,14 @@ async def lifespan(app: FastAPI):
     app.state.upstox_client = upstox_client
     app.state.dhan_client = dhan_client
     # In-container Dhan token self-mint: a daemon thread validates the env
-    # token every 10 minutes and, when it is dead, mints a fresh 24h token
-    # via TOTP+PIN (DHAN_PIN + DHAN_RENEW_TOKEN env) and swaps it live into
-    # os.environ + the DhanClient. This is the durable fix for the stale
-    # env-token DH-901 problem: the container cannot see host token files,
-    # so it must be able to renew its own token.
+    # token every 5 minutes and, when it is dead or within 30 minutes of
+    # expiry, mints a fresh 24h token via TOTP+PIN (DHAN_PIN + DHAN_RENEW_TOKEN
+    # env) and swaps it live into os.environ + the DhanClient.
     try:
         from layers.brokers.token_self_mint import start_background_renewal
-        start_background_renewal(app.state, interval_s=600)
-        log.info("Dhan token self-mint background loop started (interval 600s)")
+
+        start_background_renewal(app.state, interval_s=300)
+        log.info("Dhan token self-mint background loop started (interval 300s, renew_before 1800s)")
     except Exception as e:
         log.error("token self-mint loop failed to start", error=str(e))
     app.state.async_session_factory = async_session_factory
