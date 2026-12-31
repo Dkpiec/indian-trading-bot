@@ -1667,16 +1667,20 @@ class ExecutionEngine:
                 )
                 return ""
             strike, expiry = auto_strike, auto_expiry
+            # Define cache_key here so it's available for the auto_sid caching below
+            underlying_code = (cat.underlying or "NIFTY").upper()
+            cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
             if auto_sid:
                 _security_id_cache[cache_key] = auto_sid
                 params["security_id"] = auto_sid
                 return auto_sid
-        # Cache resolved ids in a process-local dict (keyed by
-        # (segment, underlying, expiry, strike, option_type)) — including
-        # underlying prevents cross-underlying collisions when two underlyings
-        # share the same expiry+strike+type tuple.
-        underlying_code = (cat.underlying or "NIFTY").upper()
-        cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
+        else:
+            # Cache resolved ids in a process-local dict (keyed by
+            # (segment, underlying, expiry, strike, option_type)) — including
+            # underlying prevents cross-underlying collisions when two underlyings
+            # share the same expiry+strike+type tuple.
+            underlying_code = (cat.underlying or "NIFTY").upper()
+            cache_key = (self._get_segment(cat), underlying_code, str(expiry), float(strike), option_type)
         if cache_key in _security_id_cache:
             params["security_id"] = _security_id_cache[cache_key]
             return _security_id_cache[cache_key]
