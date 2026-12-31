@@ -1584,13 +1584,16 @@ async def _handle_broker_callback(update: Update, context: ContextTypes.DEFAULT_
         f"_(FYERS can take up to 5 minutes; Dhan ~30s)_",
         parse_mode="Markdown",
     )
-    asyncio.create_task(_run_refresh_in_background(broker, creds, query))
+    bot_mgr = context.bot_data.get("bot_manager")
+    asyncio.create_task(_run_refresh_in_background(broker, creds, query, bot_mgr=bot_mgr))
 
 
 async def _run_refresh_in_background(
     broker: str,
     creds: dict,
     query,
+    *,
+    bot_mgr=None,
 ) -> None:
     """Trigger DhanClient hot-reload of the token from disk sources.
 
@@ -1601,11 +1604,6 @@ async def _run_refresh_in_background(
     freshest valid token, which is exactly what was missing when the
     refresh cron wrote a new token but the app kept the stale one.
     """
-    if not update.callback_query:
-        return
-    query = update.callback_query
-
-    bot_mgr = context.bot_data.get("bot_manager")
     dhan_client = getattr(bot_mgr, "_app_state_dhan_client", None)
     if dhan_client is None:
         await query.edit_message_text(
