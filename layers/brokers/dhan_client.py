@@ -303,7 +303,7 @@ class DhanClient(BrokerBase):
     # Yahoo has NIFTY (and BANKNIFTY) index tickers but NO free SENSEX one.
     # SENSEX falls back to the Dhan poll only; the Dhan index LTP is the
     # primary source for SENSEX.
-    YAHOO_INDEX = {"NIFTY": "%5ENSEI", "SENSEX": "%5EBSESN", "BANKNIFTY": "%5ENSEI"}
+    YAHOO_INDEX = {"NIFTY": "%5ENSEI", "SENSEX": "%5EBSESN", "BANKNIFTY": "%5ENSEBANK"}
 
     # Per-symbol failure state so we stop hammering a dead Dhan endpoint.
     # Instance-level, NOT class-level: a class attribute would be shared

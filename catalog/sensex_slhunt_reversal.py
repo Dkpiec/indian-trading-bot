@@ -89,60 +89,55 @@ _sensex_lock = threading.Lock()
 _SENSEX_POLL_S = 3.0  # poll the live quote at most once every 3s
 
 
-def _fetch_sensex_5m_candles() -> list:
-    """Return [(ts_epoch, open, high, low, close)] for today's SENSEX 5m bars.
+def record_sensex_spot(spot: float, ts: Optional[float] = None) -> None:
+    """Record a live SENSEX index tick from Upstox WS into 5m bars.
 
-    Polls the Dhan SENSEX index live quote (free, not a chargeable
-    historical endpoint) every few seconds and accumulates real 5m bars in
-    memory. The caller (the 1s tick loop) never blocks on the network:
-    each call is a single small POST at most every _SENSEX_POLL_S, and a
-    failed poll simply keeps the bars accumulated so far.
+    Replaces the old unauthenticated Dhan REST quote poll so SENSEX102
+    builds real 5m OHLC bars from the live BSE_INDEX|SENSEX WS stream with
+    zero chargeable or unauthenticated Dhan quote requests.
+    """
+    import time
+
+    try:
+        px = float(spot)
+    except (TypeError, ValueError):
+        return
+    if px <= 0:
+        return
+    now = float(ts) if ts is not None else time.time()
+    bucket = int(now // 300) * 300
+    with _sensex_lock:
+        bars = _sensex_bars["bars"]
+        if bars and bars[-1][0] == bucket:
+            _, o, h, l, _ = bars[-1]
+            bars[-1] = (bucket, o, max(h, px), min(l, px), px)
+        elif not bars or bucket > bars[-1][0]:
+            bars.append((bucket, px, px, px, px))
+        _sensex_bars["poll_ts"] = now
+        # Drop bars older than one trading day (restart safety).
+        day_start = (
+            datetime.now(timezone.utc)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+        _sensex_bars["bars"] = [b for b in bars if b[0] >= day_start - 300]
+
+
+def _fetch_sensex_5m_candles(spot_ltp: Optional[float] = None) -> list:
+    """Return [(ts_epoch, open, high, low, close)] for today's completed SENSEX 5m bars.
+
+    Bars are populated by record_sensex_spot() from the live Upstox WS
+    BSE_INDEX|SENSEX feed (and optionally from state["spot_ltp"] passed in
+    by evaluate_tick). Never calls Dhan REST quote/historical endpoints.
     """
     import time
 
     now = time.time()
-    with _sensex_lock:
-        need_poll = now - _sensex_bars["poll_ts"] >= _SENSEX_POLL_S
-        _sensex_bars["poll_ts"] = now  # throttle marker even if the poll fails
-
-    if need_poll:
-        try:
-            url = f"{DHAN_BASE}/market/quote"
-            # Dhan v2: index quotes use exchangeSegment="IDX_I"; the response
-            # is a flat {"data": [ {...} ]} list (NOT data.data).
-            payload = {"securityId": SENSEX_INDEX_ID, "exchangeSegment": "IDX_I"}
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode())
-            spot: Optional[float] = None
-            for item in data.get("data") or []:
-                if isinstance(item, dict) and str(item.get("securityId")) == SENSEX_INDEX_ID:
-                    spot = float(item.get("lastPrice") or item.get("last_price") or 0) or None
-            if spot is not None:
-                with _sensex_lock:
-                    bars = _sensex_bars["bars"]
-                    # Bucket the quote into 5m bars (floor the epoch to 5m).
-                    bucket = int(now // 300) * 300
-                    if bars and bars[-1][0] == bucket:
-                        o, h, l, c = bars[-1][1], bars[-1][2], bars[-1][3], bars[-1][4]
-                        bars[-1] = (bucket, o, max(h, spot), min(l, spot), spot)
-                    else:
-                        bars.append((bucket, spot, spot, spot, spot))
-                    # Drop bars older than one trading day (restart safety).
-                    day_start = (
-                        datetime.now(timezone.utc)
-                        .replace(hour=0, minute=0, second=0, microsecond=0)
-                        .timestamp()
-                    )
-                    _sensex_bars["bars"] = [b for b in bars if b[0] >= day_start - 300]
-        except Exception as e:
-            log.warning("SENSEX SLHUNT index poll failed", error=str(e))
-            spot = None
+    if spot_ltp is not None and spot_ltp > 0:
+        with _sensex_lock:
+            need_record = now - _sensex_bars["poll_ts"] >= _SENSEX_POLL_S
+        if need_record:
+            record_sensex_spot(spot_ltp, now)
 
     with _sensex_lock:
         completed_cut = now - 300
@@ -232,7 +227,7 @@ class StrategyPlugin:
         # Determine which leg this instance trades (CE or PE).
         opt_type = str(params.get("option_type") or "CE").upper()
 
-        candles = _fetch_sensex_5m_candles()
+        candles = _fetch_sensex_5m_candles(spot_ltp=float(state.get("spot_ltp") or 0.0) or None)
         if not candles:
             return None
         # Only evaluate the most recently COMPLETED bar. The Yahoo chart

@@ -190,9 +190,9 @@ class MarketDataFeed:
         # for BOTH option and index LTPs (the option auto-resolver reads
         # index LTPs from this same feed).
         index_keys = [
-            "NSE_INDEX|NIFTY",
+            "NSE_INDEX|Nifty 50",
             "BSE_INDEX|SENSEX",
-            "NSE_INDEX|BANKNIFTY",
+            "NSE_INDEX|Nifty Bank",
         ]
         new_keys.extend(
             k for k in index_keys if k not in self._ws_subscribed and k not in instrument_keys
@@ -254,9 +254,14 @@ class MarketDataFeed:
         for BOTH option LTPs and index LTPs, as intended.
         """
         # Map Upstox index instrument keys -> underlying code for the cache.
+        # Real Upstox V3 keys (verified against NSE.json.gz) are "Nifty 50"
+        # and "Nifty Bank"; keep legacy aliases for backwards compatibility
+        # with unit tests / older mocks.
         index_key_map = {
+            "NSE_INDEX|Nifty 50": "NIFTY",
             "NSE_INDEX|NIFTY": "NIFTY",
             "BSE_INDEX|SENSEX": "SENSEX",
+            "NSE_INDEX|Nifty Bank": "BANKNIFTY",
             "NSE_INDEX|BANKNIFTY": "BANKNIFTY",
         }
         try:
@@ -293,7 +298,15 @@ class MarketDataFeed:
                     # option auto-resolver (WS is now the primary index source).
                     underlying_code = index_key_map.get(key)
                     if underlying_code:
-                        _index_ltp_cache[underlying_code] = (float(ltp), time.time())
+                        tick_ts = time.time()
+                        _index_ltp_cache[underlying_code] = (float(ltp), tick_ts)
+                        if underlying_code == "SENSEX":
+                            try:
+                                from catalog.sensex_slhunt_reversal import record_sensex_spot
+
+                                record_sensex_spot(float(ltp), tick_ts)
+                            except Exception:  # noqa: BLE001
+                                pass
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -776,6 +789,18 @@ class ExecutionEngine:
         #     every tick so a stale feed self-heals within ~60s.
         await self._feed._maybe_reconnect_ws()
 
+        # 1c. Periodic index LTP re-prime: if any underlying's cached spot is
+        #     missing or >120s stale, re-prime via WS/Yahoo (at most every 60s)
+        #     so auto-contract resolution and ORB spot checks never starve.
+        now_t = time.time()
+        if now_t - getattr(self, "_last_index_prime_ts", 0.0) >= 60.0:
+            if any(
+                not _index_ltp_cache.get(u) or (now_t - _index_ltp_cache[u][1]) > 120.0
+                for u in ("NIFTY", "BANKNIFTY", "SENSEX")
+            ):
+                self._last_index_prime_ts = now_t
+                await self._prime_index_ltps(["NIFTY", "BANKNIFTY", "SENSEX"])
+
         # 2. Process each armed subscription
         for sub in armed_subs:
             try:
@@ -874,9 +899,13 @@ class ExecutionEngine:
         )
 
         if action == "ENTRY":
-            await self._execute_entry(plugin, instance_id, uid, cat, signal, ltp)
+            await self._execute_entry(
+                plugin, instance_id, uid, cat, signal, ltp, params=merged_params
+            )
         elif action == "EXIT":
-            await self._execute_exit(plugin, instance_id, uid, cat, signal, ltp)
+            await self._execute_exit(
+                plugin, instance_id, uid, cat, signal, ltp, params=merged_params
+            )
 
     # ------------------------------------------------------------------
     # State building
@@ -1098,6 +1127,7 @@ class ExecutionEngine:
         cat,
         signal: Dict[str, Any],
         ltp: float,
+        params: Optional[dict] = None,
     ) -> None:
         """Place an entry order and create the StrategyInstance."""
         from layers.state.models import StrategyInstance, TradeOrderLedger
@@ -1146,9 +1176,9 @@ class ExecutionEngine:
                 )
                 return
 
-        # Place the order via Dhan
-        symbol = self._get_symbol(cat)
-        security_id = await self._get_security_id(cat)
+        # Place the order via Dhan (using merged default_params + custom_params)
+        symbol = self._get_symbol(cat, params)
+        security_id = await self._get_security_id(cat, params)
         if not security_id:
             # Dhan rejects orders with an empty securityId, so never send
             # one. The id is resolved from the option chain on the next
@@ -1291,6 +1321,7 @@ class ExecutionEngine:
         cat,
         signal: Dict[str, Any],
         ltp: float,
+        params: Optional[dict] = None,
     ) -> None:
         """Close the position and update P&L."""
         from layers.state.models import StrategyInstance, TradeOrderLedger
@@ -1315,8 +1346,8 @@ class ExecutionEngine:
         if qty <= 0:
             log.warning("Exit skipped: no position qty resolved", instance_id=instance_id)
             return
-        symbol = self._get_symbol(cat)
-        security_id = await self._get_security_id(cat)
+        symbol = self._get_symbol(cat, params)
+        security_id = await self._get_security_id(cat, params)
         if not security_id:
             # Cannot close a position without the contract id; the next tick
             # retries once the option-chain resolver has populated it.
@@ -1581,8 +1612,17 @@ class ExecutionEngine:
         Per-user subscription custom_params are merged ON TOP of catalog
         default_params (they were silently ignored before).
         """
+        merged = dict(cat.default_params or {})
+        if custom_params:
+            merged.update(custom_params)
+        merged.setdefault("auto_enter", True)
         if instance_id in self._plugins:
-            return self._plugins[instance_id]
+            # Refresh live plugin params so PUT /strategies/{id}/params updates
+            # take effect on the next tick without requiring a restart.
+            cached_plugin = self._plugins[instance_id]
+            if hasattr(cached_plugin, "params") and isinstance(cached_plugin.params, dict):
+                cached_plugin.params.update(merged)
+            return cached_plugin
 
         # Resolve the plugin module: use _PLUGIN_MAP, fall back to plugin_file column
         module_name = self._PLUGIN_MAP.get(cat.id)

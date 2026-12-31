@@ -84,8 +84,8 @@ class StrategyPlugin:
             if self.params.get("regime_filter_failed", False):
                 return None
 
-            or_high = self._safe_float(p.get("or_high"), 0.0)
-            or_low = self._safe_float(p.get("or_low"), 0.0)
+            or_high = self._safe_float(p.get("or_high") or state.get("or_high"), 0.0)
+            or_low = self._safe_float(p.get("or_low") or state.get("or_low"), 0.0)
             or_width = or_high - or_low if (or_high > 0 and or_low > 0) else 0.0
             displacement_buffer = (
                 0.20 * or_width
@@ -114,17 +114,21 @@ class StrategyPlugin:
             if min_premium > 0 and ref_prem > 0 and ref_prem < min_premium:
                 return None
 
-            # Bullish Breakout (CE Entry): Spot > OR_HIGH + (0.15 * OR_WIDTH)
-            if trigger_type == "BREAKOUT":
-                entry_level = or_high + displacement_buffer
-                if or_high > 0 and ltp > entry_level:
-                    return {"action": "ENTRY", "side": default_side, "qty": qty}
+            # Compare INDEX SPOT (never the option premium `ltp`) against the
+            # index opening-range breakout/breakdown levels.
+            spot_ltp = self._safe_float(state.get("spot_ltp"), 0.0)
+            if spot_ltp > 0:
+                # Bullish Breakout (CE Entry): Spot > OR_HIGH + (0.20 * OR_WIDTH)
+                if trigger_type == "BREAKOUT":
+                    entry_level = or_high + displacement_buffer
+                    if or_high > 0 and spot_ltp > entry_level:
+                        return {"action": "ENTRY", "side": default_side, "qty": qty}
 
-            # Bearish Breakdown (PE Entry): Spot < OR_LOW - (0.15 * OR_WIDTH)
-            elif trigger_type == "BREAKDOWN":
-                entry_level = or_low - displacement_buffer
-                if or_low > 0 and ltp < entry_level:
-                    return {"action": "ENTRY", "side": default_side, "qty": qty}
+                # Bearish Breakdown (PE Entry): Spot < OR_LOW - (0.20 * OR_WIDTH)
+                elif trigger_type == "BREAKDOWN":
+                    entry_level = or_low - displacement_buffer
+                    if or_low > 0 and spot_ltp < entry_level:
+                        return {"action": "ENTRY", "side": default_side, "qty": qty}
 
         # 2. EXIT LOGIC & RISK MANAGEMENT
         if state["net_qty"] != 0 and state["entry_price"] > 0:

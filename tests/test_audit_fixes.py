@@ -128,7 +128,8 @@ class TestSensexBars:
     def test_source_accumulates_bars(self):
         src = _src("catalog/sensex_slhunt_reversal.py")
         assert "_sensex_bars" in src
-        assert "IDX_I" in src  # correct Dhan v2 index segment (was "INDEX")
+        assert "record_sensex_spot" in src  # fed from live Upstox WS BSE_INDEX|SENSEX ticks
+        assert "/market/quote" not in src  # no unauthenticated Dhan REST quote calls
         # The old single synthetic bar must be gone.
         assert "[(ts, ltp, ltp, ltp, ltp)]" not in src
 
